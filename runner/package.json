@@ -1,0 +1,19 @@
+{
+  "name": "@rally/runner",
+  "private": true,
+  "type": "module",
+  "description": "Workspace agent inside each project container: file sync, terminals, run console and app proxy.",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "check": "tsc -p ."
+  },
+  "dependencies": {
+    "node-pty": "^1.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/ws": "^8"
+  }
+}

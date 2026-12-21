@@ -1,0 +1,105 @@
+/* Conversation picker. */
+.thread {
+  position: relative;
+}
+.thread-pick {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.thread-pick:hover,
+.thread-pick[aria-expanded='true'] {
+  background: var(--soft);
+}
+.thread-pick .title {
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.thread-pick small {
+  flex: none;
+  margin-left: auto;
+  color: var(--mute);
+  font-size: 11px;
+}
+.thread-pick svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+.thread-menu {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 2px);
+  left: 10px;
+  right: 10px;
+  max-height: 340px;
+  overflow: auto;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 30px #0003;
+}
+.thread-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.thread-menu button:hover,
+.thread-menu button.on {
+  background: var(--soft);
+}
+.thread-menu button.on .title {
+  font-weight: 600;
+}
+.thread-menu button.new {
+  color: var(--purple);
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+  border-radius: 8px 8px 0 0;
+  margin-bottom: 4px;
+}
+.thread-menu svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.thread-menu .title {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.thread-menu small {
+  color: var(--mute);
+  font-size: 11px;
+}
+.thread-menu .live {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin: 0 3px;
+  border-radius: 50%;
+  background: var(--accent);
+}

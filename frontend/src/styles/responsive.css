@@ -1,0 +1,78 @@
+/* Narrow screens and reduced motion. */
+@media (max-width: 980px) {
+  .top {
+    gap: 2px;
+  }
+  .faces small,
+  .top .run span,
+  .top .primary span {
+    display: none;
+  }
+  .panes {
+    padding-left: 3px;
+  }
+  .bar {
+    padding: 0 5px;
+  }
+  .workspace {
+    padding: 6px;
+    gap: 5px;
+  }
+}
+@media (max-width: 740px) {
+  .workspace .side {
+    position: fixed;
+    z-index: 12;
+    inset: 64px 6px 6px 6px;
+    box-shadow: 0 10px 35px #0002;
+    border-radius: 14px;
+  }
+  .side .assistant {
+    background: var(--panel);
+  }
+  .top {
+    overflow-x: auto;
+    padding: 6px;
+  }
+  .top .project {
+    max-width: 105px;
+  }
+  .top .project svg,
+  .top .profile,
+  .faces .avatar:not(:first-child) {
+    display: none;
+  }
+  .top button:not(.icon) {
+    padding: 6px;
+  }
+  .preview .bar small {
+    font-size: 10px;
+  }
+  .preview .bar strong {
+    display: none;
+  }
+  .preview .bar {
+    gap: 0;
+  }
+  .dashboard nav {
+    padding: 10px;
+    flex-wrap: wrap;
+  }
+  .dashboard .brand {
+    font-size: 15px;
+  }
+  .library {
+    margin-top: 36px;
+  }
+  .tree .actions {
+    display: flex;
+    position: static;
+    background: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

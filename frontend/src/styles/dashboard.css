@@ -1,0 +1,113 @@
+/* Page backgrounds, empty states, the welcome screen and the project library. */
+.center,
+.dashboard,
+.workspace {
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--mute) 13%, transparent) 0.75px,
+    transparent 0.85px
+  );
+  background-size: 16px 16px;
+}
+.center,
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+  padding: 20px;
+}
+.center,
+.dashboard {
+  min-height: 100dvh;
+}
+.welcome {
+  width: min(410px, 100%);
+  padding: 38px;
+  display: grid;
+  gap: 22px;
+  text-align: left;
+}
+.welcome h1 {
+  margin-top: 16px;
+  font-size: 35px;
+}
+.welcome p,
+.empty p,
+.modal p,
+.intro p {
+  color: var(--mute);
+}
+.welcome a.primary {
+  padding: 12px;
+}
+.dashboard nav {
+  padding: 12px 5vw;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.library {
+  width: min(1080px, 92%);
+  margin: 64px auto;
+}
+.filters {
+  margin: 24px 0 16px;
+  flex-wrap: wrap;
+}
+.filters button[aria-pressed='true'] {
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.search {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  color: var(--mute);
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.search input:not(.monaco *) {
+  border: none;
+  background: none;
+}
+.library .empty {
+  padding: 80px 20px;
+}
+.library .empty > svg,
+.intro > svg {
+  color: var(--accent);
+  width: 28px;
+  height: 28px;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
+  gap: 14px;
+}
+.card {
+  padding: 20px;
+  display: grid;
+  gap: 20px;
+  overflow-wrap: anywhere;
+}
+.card h2 {
+  overflow-wrap: anywhere;
+}
+.card .row > svg:first-child {
+  color: var(--accent);
+}
+.card:hover {
+  box-shadow: 0 6px 18px #14272f10;
+  transform: translateY(-2px);
+  border-color: var(--accent);
+}
+.tag {
+  padding: 2px 7px;
+  background: var(--soft);
+  color: var(--mute);
+  font-size: 11px;
+  border-radius: 6px;
+  text-transform: capitalize;
+}

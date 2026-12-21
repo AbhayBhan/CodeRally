@@ -1,0 +1,174 @@
+/* Log in, sign up, invitations and the company page. */
+.auth form {
+  display: grid;
+  gap: 14px;
+}
+.auth label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.auth label small {
+  font-weight: 400;
+  color: var(--mute);
+}
+.auth input {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+.auth input:focus {
+  outline: none;
+  border-color: var(--purple);
+}
+.auth form .primary {
+  justify-content: center;
+}
+.auth .switch {
+  display: block;
+  margin: 0;
+  padding: 0;
+  background: none;
+  font-size: 13px;
+}
+.auth .switch a {
+  color: var(--purple);
+  font-weight: 600;
+}
+button.quiet {
+  background: none;
+  border: 0;
+  color: var(--mute);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+a.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 550;
+  text-decoration: none;
+}
+a.button svg {
+  width: 15px;
+  height: 15px;
+}
+.create-company {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 16px;
+  margin-bottom: 20px;
+}
+.create-company > div {
+  flex: 1 1 260px;
+}
+.create-company p {
+  margin: 2px 0 0;
+  color: var(--mute);
+  font-size: 13px;
+}
+.create-company input,
+.company input,
+.company select {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+.company nav a {
+  gap: 6px;
+  color: var(--ink);
+  font-weight: 550;
+  text-decoration: none;
+}
+.company .rename input {
+  font-size: 22px;
+  font-weight: 650;
+  border-color: transparent;
+  background: none;
+  padding: 4px 6px;
+}
+.company .rename input:hover,
+.company .rename input:focus {
+  border-color: var(--line);
+  outline: none;
+}
+.panel-card {
+  padding: 18px;
+  margin-top: 16px;
+}
+.panel-card h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+.panel-card h2 svg {
+  width: 16px;
+  height: 16px;
+}
+.company .invite {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.company .invite input {
+  flex: 1 1 220px;
+}
+.invite-link {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--soft);
+}
+.invite-link p {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.invite-link input {
+  flex: 1;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+.people {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.people li {
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.people li:first-child {
+  border-top: 0;
+}
+.people li > div {
+  display: grid;
+  min-width: 0;
+}
+.people small {
+  color: var(--mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+button.danger {
+  color: #fff;
+  background: var(--error);
+  border-color: var(--error);
+}

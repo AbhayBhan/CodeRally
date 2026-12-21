@@ -1,0 +1,259 @@
+/* Conversation panel: messages, Markdown, code and the composer. */
+.assistant {
+  background:
+    linear-gradient(160deg, color-mix(in srgb, var(--purple) 6%, transparent), transparent 35%),
+    color-mix(in srgb, var(--panel) 82%, transparent);
+  backdrop-filter: blur(24px);
+}
+.assistant > .bar > svg,
+.by > svg,
+.intro > svg {
+  color: var(--purple);
+  margin-left: 4px;
+}
+.thread {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--mute);
+}
+.thread select:not(.monaco *) {
+  flex: 1;
+  appearance: none;
+  border: none;
+  background: none;
+  padding-left: 0;
+  color: var(--ink);
+  font-weight: 560;
+}
+option {
+  background: var(--panel);
+  color: var(--ink);
+}
+.messages {
+  padding: 15px 16px;
+  overflow-wrap: anywhere;
+}
+.intro {
+  padding: 12% 0;
+  display: grid;
+  gap: 10px;
+}
+.intro button:not(.icon) {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+  white-space: normal;
+  text-align: left;
+  justify-content: start;
+}
+.intro button:hover {
+  color: var(--purple);
+}
+article {
+  padding: 2px 0 18px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.by {
+  margin: 0 0 9px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.by .avatar {
+  width: 22px;
+  height: 22px;
+  font-size: 10px;
+}
+.by small {
+  margin-left: auto;
+}
+.prompt {
+  padding: 10px 12px;
+  background: var(--soft);
+  border-radius: 3px 12px 12px;
+  white-space: pre-wrap;
+}
+.context,
+.messages details,
+.attachments {
+  font-size: 12px;
+  color: var(--mute);
+  margin: 8px 0;
+}
+.messages .context {
+  margin-bottom: 20px;
+}
+details p {
+  margin: 5px 0;
+}
+summary {
+  font-size: 12px;
+  font-weight: 550;
+}
+.tag.running,
+.tag.review {
+  color: var(--purple);
+}
+.tag.conflict,
+.tag.failed,
+.warning {
+  color: var(--error);
+}
+.markdown {
+  line-height: 1.68;
+}
+.markdown :is(p, h1, h2, h3, ul, ol) {
+  margin: 9px 0;
+}
+.markdown h1,
+.markdown h2 {
+  font-size: 16px;
+  letter-spacing: -0.3px;
+}
+.markdown ul,
+.markdown ol {
+  padding-left: 19px;
+}
+.markdown a,
+.modal a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.markdown table {
+  display: block;
+  overflow: auto;
+}
+.markdown td,
+.markdown th {
+  border: 1px solid var(--line);
+  padding: 4px;
+}
+pre,
+code {
+  background: var(--soft);
+  font:
+    12px/1.65 'SFMono-Regular',
+    Consolas,
+    monospace;
+  border-radius: 5px;
+}
+code {
+  padding: 2px 4px;
+}
+pre {
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  max-height: 45vh;
+}
+pre code {
+  padding: 0;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal {
+  color: var(--purple);
+}
+.hljs-string,
+.hljs-attr,
+.hljs-tag {
+  color: var(--accent);
+}
+.hljs-number,
+.hljs-title {
+  color: var(--u4);
+}
+.hljs-comment {
+  color: var(--mute);
+  font-style: italic;
+}
+button.change {
+  border: 1px solid var(--line);
+  width: 100%;
+  margin-top: 10px;
+  color: var(--purple);
+  background: var(--panel);
+}
+.compose-wrap {
+  padding: 8px 11px 10px;
+  text-align: center;
+  position: relative;
+}
+.composer,
+.attachments {
+  padding: 9px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  box-shadow: 0 4px 20px #17263a09;
+  text-align: left;
+}
+.composer:focus-within {
+  border-color: var(--purple);
+}
+.composer textarea:not(.monaco *) {
+  outline: none;
+  background: none;
+  border: 0;
+  resize: none;
+  padding: 6px;
+  font-size: 13px;
+}
+.composer .context {
+  margin: 0;
+  flex-wrap: wrap;
+  max-height: 120px;
+  overflow: auto;
+}
+.composer details {
+  max-width: 100%;
+}
+.composer .context button {
+  padding: 2px 4px;
+  font-size: 11px;
+}
+.composer select:not(.monaco *) {
+  border: none;
+  font-size: 12px;
+}
+.composer select.model-picker:not(.monaco *) {
+  max-width: 160px;
+  padding: 5px 6px;
+  font-weight: 560;
+  color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 8%, transparent);
+  text-overflow: ellipsis;
+}
+.compose-wrap > small {
+  display: block;
+  font-size: 10.5px;
+  margin-top: 6px;
+}
+.attachments {
+  position: absolute;
+  bottom: 97%;
+  left: 12px;
+  right: 12px;
+  max-height: 210px;
+  overflow: auto;
+  z-index: 2;
+}
+.attachments label {
+  display: flex;
+  gap: 7px;
+  padding: 5px;
+  overflow-wrap: anywhere;
+}
+.mention {
+  position: relative;
+}
+.mention select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+}
+.mention:focus-within {
+  outline: 2px solid var(--accent);
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@rally/frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@radix-ui/react-dialog": "^1.1",
+    "@radix-ui/react-tooltip": "^1.2",
+    "@rally/shared": "*",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "diff": "^8",
+    "idb-keyval": "^6",
+    "lucide-react": "^0.562",
+    "monaco-editor": "0.52.2",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-markdown": "^10",
+    "react-resizable-panels": "^2.1",
+    "rehype-highlight": "^7",
+    "remark-gfm": "^4",
+    "y-monaco": "^0.1.6",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "vite": "^7"
+  }
+}

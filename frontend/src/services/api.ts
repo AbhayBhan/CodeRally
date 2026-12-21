@@ -1,0 +1,20 @@
+// JSON requests to the Code Rally API. Errors carry the server's message and HTTP status.
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message)
+  }
+}
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(
+    '/api/' + path,
+    body === undefined
+      ? {}
+      : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
+  )
+  const value = await res.json()
+  if (!res.ok) throw new ApiError(value.message ?? 'Request failed', res.status)
+  return value
+}

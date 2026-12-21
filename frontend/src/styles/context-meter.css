@@ -1,0 +1,128 @@
+/* Context meter, stopped tag and the Secrets panel. */
+.context-meter {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  font-size: 11px;
+  color: var(--mute);
+  overflow: hidden;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.context-meter i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+button.context-meter {
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+.context-meter {
+  gap: 0;
+  padding: 0;
+}
+.context-meter .window {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 8px;
+}
+.context-meter .spent {
+  padding: 0 8px;
+  border-left: 1px solid var(--line);
+}
+.meter-pop {
+  position: fixed;
+  z-index: 50;
+  width: 280px;
+  padding: 12px;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 30px #0003;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.meter-pop p {
+  margin: 6px 0;
+  color: var(--mute);
+}
+.meter-bar {
+  display: flex;
+  height: 8px;
+  margin: 8px 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--soft);
+}
+.meter-pop ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.meter-pop li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+}
+.meter-pop li span {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.meter-pop li i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.meter-pop .p0 {
+  background: var(--accent);
+}
+.meter-pop .p1 {
+  background: var(--purple);
+}
+.meter-pop .p2 {
+  background: #d08a2e;
+}
+.meter-pop .p3 {
+  background: #7a8a99;
+}
+.meter-pop .p4 {
+  background: #b9c2cc;
+}
+.tag.stopped {
+  color: var(--warning, #b26b00);
+}
+
+.modal.secrets {
+  width: min(640px, 94vw);
+}
+.secret-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 46dvh;
+  overflow: auto;
+}
+.secret {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr) auto auto;
+  gap: 6px;
+  align-items: center;
+}
+.secret input:first-child {
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.secrets .error {
+  color: var(--error);
+}

@@ -1,0 +1,122 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta
+  http-equiv="Content-Security-Policy"
+  content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+/>
+<style>
+  body {
+    margin: 0;
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    background: #f7f3e8;
+    color: #303d30;
+    font: 14px system-ui;
+  }
+  main {
+    display: grid;
+    justify-items: center;
+    gap: 12px;
+    padding: 16px;
+  }
+  header {
+    font-weight: 650;
+    letter-spacing: 0.18em;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-transform: uppercase;
+  }
+  svg {
+    width: 21px;
+    height: 21px;
+  }
+  output {
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.065em;
+    font-size: clamp(48px, min(16vw, 35vh), 96px);
+    line-height: 1.05;
+    font-weight: 580;
+  }
+  div {
+    display: flex;
+    gap: 8px;
+  }
+  button {
+    cursor: pointer;
+    padding: 10px 19px;
+    border-radius: 24px;
+    border: 1px solid #bbbfac;
+    color: inherit;
+    background: transparent;
+    font: 600 13px system-ui;
+  }
+  #start {
+    background: #304a3a;
+    border-color: #304a3a;
+    color: #fff;
+    min-width: 110px;
+  }
+  button:hover {
+    opacity: 0.84;
+  }
+  progress {
+    width: 180px;
+    height: 4px;
+    appearance: none;
+    margin-bottom: 6px;
+  }
+  progress::-webkit-progress-bar {
+    background: #dfdecd;
+    border-radius: 5px;
+  }
+  progress::-webkit-progress-value {
+    background: #ef8054;
+    border-radius: 5px;
+  }
+</style>
+<main>
+  <header>
+    <svg viewBox="0 0 24 24" fill="#ef8054">
+      <path d="M3 15a9 9 0 1 1 18 0Z" />
+      <path stroke="#ef8054" stroke-width="2" d="M1 18h22M6 21h12" /></svg
+    >Focus session
+  </header>
+  <output>25:00</output>
+  <progress max="1500" value="1500"></progress>
+  <div><button id="start">Start focus</button><button id="reset">Reset</button></div>
+</main>
+<script>
+  const clock = document.querySelector('output'),
+    bar = document.querySelector('progress')
+  const start = document.querySelector('#start')
+  let left = 1500,
+    timer
+  function render() {
+    clock.textContent = [Math.floor(left / 60), left % 60]
+      .map((v) => String(v).padStart(2, '0'))
+      .join(':')
+    bar.value = left
+    start.textContent = timer ? 'Pause' : left === 1500 ? 'Start focus' : left ? 'Resume' : 'Start again'
+  }
+  function pause() {
+    clearInterval(timer)
+    timer = undefined
+    render()
+  }
+  start.onclick = () => {
+    if (timer) return pause()
+    if (!left) left = 1500
+    timer = setInterval(() => {
+      if (--left === 0) pause()
+      render()
+    }, 1000)
+    render()
+  }
+  document.querySelector('#reset').onclick = () => {
+    left = 1500
+    pause()
+  }
+</script>

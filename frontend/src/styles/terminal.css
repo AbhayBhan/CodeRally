@@ -1,0 +1,92 @@
+/* Workspace terminal, console, webview address bar and the template picker. */
+.term-panel .bar {
+  padding-left: 0;
+  gap: 4px;
+}
+.term-panel .tab svg {
+  width: 14px;
+  margin-right: 5px;
+  vertical-align: -2px;
+}
+.term-panel .bar small {
+  color: var(--mute);
+  min-width: 0;
+}
+.term-panel .note {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--mute);
+  background: var(--soft);
+  border-bottom: 1px solid var(--line);
+}
+.terminals {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: var(--panel);
+}
+.xterm-host {
+  position: absolute;
+  inset: 6px 4px 2px 10px;
+}
+.xterm-host .xterm-viewport {
+  scrollbar-width: thin;
+}
+.preview .address {
+  flex: 1;
+  max-width: 360px;
+  min-width: 80px;
+  margin: 0 4px;
+}
+.preview .address input {
+  width: 100%;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--soft);
+  color: var(--ink);
+  font:
+    12px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+}
+.templates {
+  border: 0;
+  padding: 0;
+  margin: 14px 0;
+  display: grid;
+  gap: 8px;
+}
+.templates legend {
+  font-size: 12px;
+  color: var(--mute);
+  margin-bottom: 6px;
+}
+.templates label {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.templates label.picked {
+  border-color: var(--accent);
+  background: var(--tint);
+}
+.templates label input {
+  width: auto;
+  padding: 0;
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+.templates span {
+  display: grid;
+}
+.templates small {
+  color: var(--mute);
+}

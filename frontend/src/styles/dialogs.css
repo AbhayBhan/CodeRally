@@ -1,0 +1,109 @@
+/* Dialogs, diffs, conflicts and banners. */
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: #080c1655;
+  backdrop-filter: blur(5px);
+  z-index: 30;
+}
+.modal {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(445px, 94vw);
+  overflow: auto;
+  max-height: 88dvh;
+  box-shadow: 0 24px 80px #0003;
+  padding: 21px;
+  z-index: 31;
+  overflow-wrap: anywhere;
+  animation: arrive 0.16s ease-out;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    top: 51%;
+  }
+}
+.modal,
+.modal form,
+.conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.modal > * {
+  flex: none;
+}
+.modal.wide {
+  width: min(960px, 94vw);
+}
+.modal .row {
+  flex-wrap: wrap;
+}
+.member {
+  display: grid;
+  gap: 6px;
+}
+.member small {
+  flex: 1;
+}
+.split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.split > * {
+  min-width: 0;
+}
+.conflict {
+  background: var(--soft);
+  padding: 12px;
+  border-radius: 10px;
+}
+.diff span {
+  display: block;
+  min-width: max-content;
+}
+.added {
+  background: var(--tint);
+  color: var(--accent);
+}
+.removed {
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  color: var(--error);
+}
+.review-actions {
+  position: sticky;
+  bottom: -21px;
+  background: var(--panel);
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.tip,
+.banner {
+  z-index: 50;
+  padding: 6px 9px;
+  color: var(--panel);
+  background: var(--ink);
+  border-radius: 7px;
+  font-size: 12px;
+  box-shadow: var(--shadow);
+}
+.banner {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 90vw;
+}
+.banner button.icon {
+  color: inherit;
+}
+.recover {
+  max-height: 105px;
+  overflow: auto;
+  background: var(--panel);
+  color: var(--error);
+}

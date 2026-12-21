@@ -1,0 +1,65 @@
+/* Project memory and the one-line composer controls. */
+.memory {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.memory .grow {
+  white-space: pre-wrap;
+}
+.composer > .row:last-child {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+/* Mode, approval, model and send stay on one line; the model name shortens first. */
+.composer > .row.controls {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.composer > .row.controls > button:last-child {
+  margin-left: auto;
+  flex: none;
+}
+.composer .controls select.model-picker:not(.monaco *) {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 150px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.icon-select {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+  height: 28px;
+  padding: 0 5px 0 7px;
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--ink);
+  cursor: pointer;
+}
+.icon-select:hover,
+.icon-select:focus-within {
+  background: color-mix(in srgb, var(--purple) 12%, var(--soft));
+}
+.icon-select svg {
+  width: 15px;
+  height: 15px;
+}
+.icon-select svg.chevron {
+  width: 12px;
+  height: 12px;
+  opacity: 0.55;
+}
+.icon-select.auto {
+  color: var(--accent);
+}
+.icon-select select:not(.monaco *) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
