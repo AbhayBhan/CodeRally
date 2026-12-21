@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { ClientSession } from 'mongodb'
 import { Problem, ensure, type User } from '@rally/shared'
 import { env, local } from '../config.ts'
 import { transaction } from '../repository/database.ts'
@@ -10,14 +11,37 @@ import { room } from './room.ts'
 // Email accounts are keyed by their address, so each address has one account.
 export const identity = (address: string) => hash('email:' + address)
 
+// Temporary launch limit across all companies, including accounts created by invitation.
+const accountLimit = 15
+export async function ensureSignupOpen(session?: ClientSession) {
+  const count = await accounts.countDocuments({}, { limit: accountLimit, session })
+  ensure(
+    count < accountLimit,
+    'Code Rally has reached its temporary user limit. Signups are closed.',
+    403,
+  )
+}
+
+export async function registerAccount(
+  password: string,
+  create: (session: ClientSession, secret: string) => Promise<void>,
+) {
+  // Skip password hashing when full, then recheck under the application lease before writing.
+  await ensureSignupOpen()
+  const secret = await hashPassword(password)
+  await transaction(async (session) => {
+    await ensureSignupOpen(session)
+    await create(session, secret)
+  })
+}
+
 // Registering creates a company with this person as its owner. Returns the new account's id.
 export async function signUp(input: { company: string; name: string; email: string; password: string }) {
   const id = randomUUID(),
     company = randomUUID(),
     now = Date.now()
-  const secret = await hashPassword(input.password)
   try {
-    await transaction(async (session) => {
+    await registerAccount(input.password, async (session, secret) => {
       await companies.insertOne(
         { _id: company, name: input.company, owner: id, created: now },
         { session },

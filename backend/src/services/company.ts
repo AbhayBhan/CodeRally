@@ -4,9 +4,9 @@ import { env } from '../config.ts'
 import { transaction } from '../repository/database.ts'
 import { accounts, companies, companyInvites, projects, sessions } from '../repository/collections.ts'
 import { hash, token } from '../utils/crypto.ts'
-import { hashPassword, verifyPassword } from '../utils/passwords.ts'
+import { verifyPassword } from '../utils/passwords.ts'
 import { admit } from './access.ts'
-import { identity } from './accounts.ts'
+import { ensureSignupOpen, identity, registerAccount } from './accounts.ts'
 import { room } from './room.ts'
 
 type Assignable = Exclude<CompanyRole, 'owner'>
@@ -98,6 +98,7 @@ export async function invite({ user, company, owner }: Manager, email: string, r
   ensure(owner || role !== 'admin', 'Only the owner can invite admins.', 403)
   const existing = await accounts.findOne({ _id: identity(email) })
   ensure(!existing?.company, 'This person already belongs to a company.', 409)
+  if (!existing) await ensureSignupOpen()
   const key = token(),
     id = randomUUID()
   await transaction(async (session) => {
@@ -200,8 +201,7 @@ export async function acceptInvite(
     return existing.id
   }
   const id = randomUUID()
-  const secret = await hashPassword(input.password)
-  await transaction(async (session) => {
+  await registerAccount(input.password, async (session, secret) => {
     const used = await companyInvites.deleteOne({ _id: key }, { session })
     ensure(used.deletedCount, 'This invitation was already used.', 410)
     await accounts.insertOne(

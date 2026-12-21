@@ -11,6 +11,7 @@ const leases = db.collection<{
   until: Date
   revision: string
   retired: string[]
+  writes?: number
 }>('leases')
 const holder = randomUUID()
 const revision = process.env.CONTAINER_APP_REVISION ?? 'local'
@@ -18,9 +19,11 @@ const expiry = () => new Date(Date.now() + 30000)
 
 // Inside a transaction: fails when another server has taken over.
 export async function extendLease(session: ClientSession) {
+  // Force a write even if two transactions set the same expiry millisecond. Concurrent
+  // signups must conflict and retry before they can both claim the last account.
   const result = await leases.updateOne(
     { _id: 'app', holder },
-    { $set: { until: expiry() } },
+    { $set: { until: expiry() }, $inc: { writes: 1 } },
     { session },
   )
   ensure(result.matchedCount, 'Application lease expired. Reconnect.', 503)
