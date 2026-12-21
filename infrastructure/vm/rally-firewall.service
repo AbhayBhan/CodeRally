@@ -1,0 +1,14 @@
+[Unit]
+Description=Code Rally workspace firewall
+Documentation=file:///opt/coderally/infrastructure/vm/firewall.sh
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rally-firewall
+
+[Install]
+WantedBy=multi-user.target docker.service

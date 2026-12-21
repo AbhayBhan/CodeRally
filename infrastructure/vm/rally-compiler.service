@@ -1,0 +1,19 @@
+[Unit]
+Description=Code Rally compiler (internal esbuild service)
+After=network.target
+
+[Service]
+# A throwaway user with no access to the Docker socket or /opt/coderally/.env.
+DynamicUser=yes
+WorkingDirectory=/opt/coderally/compiler
+Environment=NODE_ENV=production PORT=4000
+# What npm start -w compiler runs, without npm and the tsx launcher, to save memory.
+ExecStart=/usr/bin/node --import tsx src/main.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

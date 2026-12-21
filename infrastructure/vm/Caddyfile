@@ -1,0 +1,31 @@
+# Code Rally on one VM. /etc/caddy/Caddyfile links here, and the hostnames come from
+# /etc/caddy/rally.env. Caddy gets and renews every certificate.
+{
+	on_demand_tls {
+		# Webview certificates are issued only for addresses the API has handed to a member.
+		ask http://127.0.0.1:4500/tls-check
+	}
+}
+
+# The editor and API, WebSockets included.
+{$RALLY_APP_HOST} {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:3000
+}
+
+# The preview shell, with the headers its build writes into staticwebapp.config.json.
+{$RALLY_SHELL_HOST} {
+	root * /opt/coderally/preview/dist
+	import /var/lib/coderally/preview-headers.caddy
+	file_server {
+		hide staticwebapp.config.json
+	}
+}
+
+# Each member's private webview origin, one certificate per address.
+*.{$RALLY_WEBVIEW_DOMAIN} {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:4500
+}

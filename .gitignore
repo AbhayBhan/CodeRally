@@ -10,3 +10,4 @@ coverage/
 tests/.auth/
 test-results/
 playwright-report/
+dist.next/

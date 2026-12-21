@@ -1,0 +1,95 @@
+# Checks every push to main and deploys it to the Azure VM. See README.md, Deployment.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # One deploy at a time. A newer push waits for the running deploy instead of cancelling it.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RESOURCE_GROUP: coderally-rg
+      NSG: coderally-nsg
+      RULE: GitHubActionsDeploy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Bundling Monaco needs more memory than the 1 GB VM has, so the runner builds the editor.
+      - run: npm run build -w frontend
+
+      # OpenID Connect: no Azure secret is stored. The identity may only change this VM's network
+      # security group, where SSH is otherwise open to the owner's address alone.
+      - name: Sign in to Azure
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Open SSH to this runner
+        run: |
+          ip=$(curl -fsS --retry 3 https://api.ipify.org)
+          az network nsg rule create --resource-group "$RESOURCE_GROUP" --nsg-name "$NSG" \
+            --name "$RULE" --priority 200 --direction Inbound --access Allow --protocol Tcp \
+            --source-address-prefixes "$ip/32" --destination-port-ranges 22 --output none
+
+      - name: Deploy
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          (umask 077 && printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key)
+          # The new security rule takes a few seconds to apply.
+          for attempt in $(seq 1 30); do
+            timeout 5 bash -c "</dev/tcp/$VM_HOST/22" 2>/dev/null && break
+            sleep 5
+          done
+          # The key's forced command on the VM deploys the commit named here, with this editor build,
+          # and nothing else.
+          tar -C frontend/dist -czf - . |
+            ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o ServerAliveInterval=30 "$VM_USER@$VM_HOST" "$GITHUB_SHA"
+
+      - name: Close SSH
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+          az network nsg rule delete --resource-group "$RESOURCE_GROUP" --nsg-name "$NSG" \
+            --name "$RULE" --output none

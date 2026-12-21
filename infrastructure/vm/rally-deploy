@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The only command the GitHub Actions deploy key may run, installed as /usr/local/bin/rally-deploy by
+# setup.sh. The commit SHA arrives as the SSH command, and the editor that the workflow built from
+# that commit arrives on standard input as a gzipped tar. One deploy runs at a time.
+set -euo pipefail
+sha=${SSH_ORIGINAL_COMMAND:-}
+if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Expected a 40-character commit SHA." >&2
+  exit 2
+fi
+editor=$(mktemp /var/lib/coderally/editor-XXXXXX.tar.gz)
+trap 'rm -f "$editor"' EXIT
+head -c 300000000 >"$editor"
+flock --wait 1200 /opt/coderally/.git /opt/coderally/infrastructure/vm/deploy.sh "$sha" "$editor"

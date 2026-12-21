@@ -53,6 +53,25 @@ export function webviewOrigin(r: Room, user: User) {
   return origin(cap)
 }
 
+// A TLS certificate may be issued only for a live webview address. A deployment's reverse proxy asks
+// before getting one, so random names under the preview domain never reach the certificate authority.
+export function issuable(domain: string) {
+  const suffix = '.' + env.RUNTIME_PREVIEW_DOMAIN
+  const c = domain.endsWith(suffix) && capabilities.get(domain.slice(0, -suffix.length))
+  return !!c && c.expires > Date.now()
+}
+// The check is answered only on the proxy's own loopback address, never for a webview host.
+function certificateCheck(req: http.IncomingMessage, res: http.ServerResponse) {
+  const url = new URL(req.url ?? '/', 'http://local')
+  if (req.headers.host !== '127.0.0.1:' + env.RUNTIME_PREVIEW_PORT || url.pathname !== '/tls-check')
+    return false
+  res.writeHead(issuable(url.searchParams.get('domain') ?? '') ? 200 : 403, {
+    'cache-control': 'no-store',
+  })
+  res.end()
+  return true
+}
+
 async function target(host: string | undefined) {
   const name = (host ?? '').split(':')[0].toLowerCase()
   const suffix = '.' + env.RUNTIME_PREVIEW_DOMAIN
@@ -128,6 +147,7 @@ function rewrite(
 
 export function startPreviewServer() {
   const server = http.createServer(async (req, res) => {
+    if (certificateCheck(req, res)) return
     const t = await target(req.headers.host)
     if (!('w' in t) || !t.w) return page(res, t.wait ? 503 : 403, t.error!, t.wait)
     const url = req.url ?? '/'

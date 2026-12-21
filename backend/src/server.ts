@@ -15,6 +15,15 @@ import { workspaceRoutes } from './routes/workspace.ts'
 import { liveRoutes } from './routes/live.ts'
 
 const production = process.env.NODE_ENV === 'production'
+// Workspace webviews load in a frame from each member's private origin under the preview domain.
+const webviews =
+  env.RUNTIME_PROVIDER === 'none'
+    ? ''
+    : ' ' +
+      env.RUNTIME_PREVIEW_SCHEME +
+      '://*.' +
+      env.RUNTIME_PREVIEW_DOMAIN +
+      (env.RUNTIME_PREVIEW_SCHEME === 'http' ? ':' + env.RUNTIME_PREVIEW_PORT : '')
 
 // The API server: security headers and origin checks on every request, JSON errors, the routes
 // and, in production, the compiled editor.
@@ -49,6 +58,7 @@ export async function createServer() {
           env.APP_ORIGIN.replace('https:', 'wss:') +
           '; frame-src ' +
           env.PREVIEW_ORIGIN +
+          webviews +
           "; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
       )
     if ((req.method !== 'GET' && req.method !== 'HEAD') || req.headers.origin || req.headers.upgrade)

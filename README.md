@@ -22,7 +22,8 @@ Code Rally is a browser workspace where a company's team builds software togethe
 | `packages/shared/` | Zod schemas, types and merge logic shared by every package |
 | `tests/unit/` | Node tests for the agent, merges, accounts, workspaces and the compiler |
 | `tests/browser/` | Playwright walkthroughs against a running local stack |
-| `infrastructure/` | Bicep for the Azure foundation and application deployments |
+| `infrastructure/` | Bicep for the Azure foundation and application deployments, and `vm/` for the single-VM [deployment](#deployment) |
+| `.github/workflows/` | Checks and deploys every push to `main` |
 | `Dockerfile` | `app`, `compiler` and `workspace` image targets |
 
 ### Backend layout
@@ -201,6 +202,36 @@ E2E_LOCAL=1 E2E_CHANNEL=chrome npm run test:e2e -- company.spec.ts
 
 Set `E2E_ORIGIN` for a deployed development environment. The walkthrough creates a project, checks collaborative editing, permissions, preview independence and removal, then requests deletion of its own project. It makes no model requests.
 
+## Deployment
+
+Code Rally runs on one Azure VM, `coderally` in resource group `coderally-rg` (Central India, Standard_B2ats_v2 with 1 GB of memory and 4 GB of swap). Caddy serves HTTPS and renews certificates. MongoDB stays on Atlas and the models on Azure OpenAI. The files are in `infrastructure/vm/`.
+
+| Host | Serves |
+| --- | --- |
+| `https://app.4-187-162-40.sslip.io` | The editor and API, `rally-api` on port 3000 |
+| `https://shell.4-187-162-40.sslip.io` | The preview shell, `preview/dist` with the headers its build defines |
+| `https://<address>.preview.4-187-162-40.sslip.io` | Webviews through the proxy on port 4500. Caddy gets a certificate on first use, only for addresses the API has issued |
+| `coderally.centralindia.cloudapp.azure.com` | SSH as `azureuser`, allowed from the owner's IP only |
+
+The sslip.io names resolve to the VM's static IP. If the IP ever changes, update `/etc/caddy/rally.env` and the origins in `/opt/coderally/.env`. If your own IP changes, edit the `AllowSSHFromAdmin` rule in `coderally-nsg`.
+
+**Deploying.** Every push to `main` runs `.github/workflows/deploy.yml`, and **Run workflow** in the Actions tab redeploys. It runs `npm run check` and `npm test` and builds the editor, because bundling Monaco needs more memory than the VM has. Then it signs in to Azure with OpenID Connect, opens port 22 to the runner's address, and runs `infrastructure/vm/deploy.sh` with a deploy key that can do nothing else. The script checks out the commit, runs `npm ci`, installs the editor build it received, builds the preview shell, rebuilds the workspace image when `runner/` or the `Dockerfile` changed, restarts the services and fails unless `/health` answers. A restart marks running Rally tasks as failed. Deploys cannot install system files, so after changing a unit, `firewall.sh` or `rally-deploy`, run `sudo bash /opt/coderally/infrastructure/vm/setup.sh` on the VM.
+
+The workflow uses the repository secrets `VM_HOST`, `VM_USER`, `VM_SSH_KEY`, `VM_KNOWN_HOSTS`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`. Its Azure identity, `coderally-github-deploy`, can change only `coderally-nsg`.
+
+**Logs and services.**
+
+```sh
+ssh azureuser@coderally.centralindia.cloudapp.azure.com
+journalctl -u rally-api -f        # API, webview proxy, workspaces and Rally
+journalctl -u rally-compiler -f
+journalctl -u caddy -f            # HTTPS and certificates
+sudo systemctl restart rally-api  # after editing /opt/coderally/.env
+docker ps --filter label=rally.managed=1
+```
+
+**Settings and isolation.** `/opt/coderally/.env` belongs to `deploy` and is readable by the `rally` service group only. Production uses the database named in `MONGODB_DB` without the `_local` suffix. `rally-firewall.service` stops workspace containers from opening connections to any port on the VM, including the unauthenticated compiler, and from reaching 169.254.169.254, the WireServer beyond DNS and private ranges. They keep internet access for npm. The compiler runs as a throwaway user without the Docker socket or `.env`.
+
 ## Release walkthrough
 
 Test with two signed-in browsers and a viewer. Have both editors change the same file, try both AI modes, intentionally overlap a manual edit with an AI change, and undo an independent AI edit. Verify that the team sees the same build and no work disappears. Disconnect and reconnect one editor, trigger an AI limit, break and repair a build, and remove the viewer from the company while their session is open.
@@ -231,6 +262,8 @@ Also run cancellation, revision requests, undo after a later edit, a service res
 
 - Locally, on OrbStack, workspace code can reach services on the Mac, including the unauthenticated compiler on port 4000. Open only trusted projects locally.
 - Changing `SECRETS_KEY` makes saved secrets unreadable until editors save them again.
+- The Azure VM has 1 GB of memory and 4 GB of swap. Workspaces are limited to 768 MB each, so run one or two at a time. If they are too slow, set `RUNTIME_PROVIDER=none` to offer only React · instant projects.
+- On the VM, a new webview address waits a few seconds on first load while Caddy gets its certificate. Addresses change after each deploy, because they live in the API's memory.
 
 ## Implementation choices
 
