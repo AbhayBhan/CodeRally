@@ -11,3 +11,6 @@ tests/.auth/
 test-results/
 playwright-report/
 dist.next/
+
+# Private local Codex transcripts and evidence archives
+/codex-evidence/
