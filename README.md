@@ -283,3 +283,7 @@ Use separate resource groups and settings for development and production. Valida
 3. Build the `app` and `compiler` Docker targets from the repository root in a trusted pipeline. Push images to the `registryHost` output with a separate publishing principal. Supply full references pinned by digest to `infrastructure/apps.bicep`. Both services use a pull-only identity scoped to this registry. The compiler has internal ingress and receives no application identity or application secrets.
 4. Use the foundation's `appOrigin` output for `APP_ORIGIN` and `VITE_APP_ORIGIN`. Build the preview workspace and publish only `preview/dist` including its generated header configuration to the separate static site. The API image includes the compiled editor. Keep one warm application replica.
 5. Run the [release walkthrough](#release-walkthrough) in development. Confirm session expiry, diagnostic redaction, Azure token accounting and alert delivery before enabling production access.
+
+## License
+
+Code Rally is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may read, run and change the code for noncommercial purposes. Commercial use requires a separate license from the copyright holder.
