@@ -42,9 +42,14 @@ type CommandOutput = {
   deletes: string[]
   seconds: number
 }
+type CommandObservation = Pick<CommandOutput, 'exitCode' | 'timedOut' | 'output' | 'install'> & {
+  command: string
+  changed: string[]
+  rejected?: string[]
+}
 type Result = {
   // stopped: the task ended on a limit or failed check with an unfinished draft to continue from.
-  kind: 'answer' | 'plan' | 'ask' | 'finish' | 'partial' | 'stopped'
+  kind: 'answer' | 'plan' | 'ask' | 'finish' | 'partial' | 'stopped' | 'blocked'
   reply: string
   suggestion?: string
   changes?: Change[]
@@ -213,6 +218,10 @@ export async function runAgent(o: Options): Promise<Result> {
   // Only stop consecutive unproductive turns. A repeated read can be needed
   // after earlier results have been trimmed, and can accompany a useful edit.
   let stalled = false
+  let repeatedCommand = false
+  // Pacing keeps requests within the minute quota, so repeated reads can otherwise alternate
+  // with new observations until the daily allowance runs out. Reset only after a draft edit.
+  let repeatedReads = 0
   const seen = new Set<string>()
   function remember(value: (typeof results)[number]) {
     // Refresh a repeated observation without paying to send two copies.
@@ -240,6 +249,8 @@ export async function runAgent(o: Options): Promise<Result> {
           r.path !== value.path ||
           (!fullRead && (r.start !== value.start || r.end !== value.end || r.query !== value.query)),
       )
+    } else if (value.tool === 'run_command') {
+      results = results.filter((r) => r.tool !== value.tool || r.command !== value.command)
     }
     results.push(
       item.length > 12000
@@ -249,6 +260,7 @@ export async function runAgent(o: Options): Promise<Result> {
             start: value.start,
             end: value.end,
             query: value.query,
+            command: value.command,
             excerpt: item.slice(0, 11500),
             truncated: true,
           }
@@ -295,15 +307,20 @@ export async function runAgent(o: Options): Promise<Result> {
   // join the draft, so Review first still decides what reaches the shared project.
   let lastCheck: string | undefined
   const ran: string[] = []
+  const commandLabel = (text: string) => '`' + text.replace(/\s+/g, ' ').slice(0, 120) + '`'
+  // A different command can change the private environment even if no tracked files change.
+  // Keep only the last completed check and bind it to the exact draft it inspected.
+  let lastCommand: { draft: Draft; version: number; result: CommandObservation } | undefined
   let commands = 0
-  async function command(text: string) {
+  async function command(text: string): Promise<CommandObservation> {
     ensure(
       o.runCommand,
       'This instant project has no workspace for commands. Suggest starting a React + Vite project.',
     )
     ensure(++commands <= 8, 'Command limit reached for this task. Finish with the current draft.')
     o.guard()
-    const shown = '`' + text.replace(/\s+/g, ' ').slice(0, 120) + '`'
+    lastCommand = undefined
+    const shown = commandLabel(text)
     o.activity('Running ' + shown)
     const r = await o.runCommand(
       draft.sources.filter((f) => !f.folder).map(({ path, text }) => ({ path, text })),
@@ -326,7 +343,7 @@ export async function runAgent(o: Options): Promise<Result> {
             (changed.length > 4 ? ' +' + (changed.length - 4) : '')
           : ''),
     )
-    return {
+    const result = {
       command: text,
       exitCode: r.exitCode,
       timedOut: r.timedOut,
@@ -335,6 +352,9 @@ export async function runAgent(o: Options): Promise<Result> {
       changed,
       rejected: rejected.length ? rejected : undefined,
     }
+    if (!r.timedOut && r.exitCode !== null && !r.files.length && !r.deletes.length)
+      lastCommand = { draft, version: draft.version, result }
+    return result
   }
   function resolvePackage(name: string) {
     ensure(
@@ -366,6 +386,7 @@ export async function runAgent(o: Options): Promise<Result> {
     o.guard()
     o.activity(command ? 'Checking a private copy · ' + command : 'Compiling private draft')
     const changed = draft.changes.flatMap((c) => (c.after && !c.after.folder ? [c.after.path] : []))
+    if (command) lastCommand = undefined
     errors = (await o.check(draft.sources, changed)).slice(0, 5)
     o.guard()
     checked = draft.version
@@ -425,6 +446,16 @@ export async function runAgent(o: Options): Promise<Result> {
               : ' Not checked: the project has no typecheck, test or build script.' + afterApply
             : ' The draft compiled successfully. Browser behavior and TypeScript types were not checked.') +
         checklist(),
+    }
+  }
+  async function stopAfterRepeatedReads(): Promise<Result> {
+    const reason = 'Rally repeatedly inspected the same files without advancing the draft.'
+    if (draft.changes.length) return await proposal(reason)
+    return {
+      kind: 'blocked',
+      stopReason: reason,
+      reply:
+        'Rally inspected the project but got stuck revisiting the same files. The requested change is still open.',
     }
   }
   // The latest review as a Markdown list, when it describes the current draft.
@@ -600,6 +631,7 @@ export async function runAgent(o: Options): Promise<Result> {
       }
       const callsLeft = o.calls - n
       const completeContext = small && draft.paths.every(fullyRead)
+      const finishInspection = repeatedReads >= 2
       // On repeated failures give the edit a concrete, visible checklist first.
       // This consumes a normal step, leaving room for the edit and a repair.
       const prepare = retryEdit && !largeBuild && completeContext && n === 0 && callsLeft >= 3
@@ -607,13 +639,15 @@ export async function runAgent(o: Options): Promise<Result> {
       // batches still need continue, including after an output-limit retry.
       const writeOnly =
         !o.plan &&
-        (completeContext ||
-          emptyFinish ||
-          idle >= 2 ||
-          callsLeft === 1 ||
-          ((callsLeft === 2 || stalled) &&
-            (draft.changes.length > 0 ||
-              results.some((r) => r.tool === 'read_file' && !r.error && !r.truncated))))
+        (callsLeft === 1 ||
+          finishInspection ||
+          (!repeatedCommand &&
+            (completeContext ||
+              emptyFinish ||
+              idle >= 2 ||
+              ((callsLeft === 2 || stalled) &&
+                (draft.changes.length > 0 ||
+                  results.some((r) => r.tool === 'read_file' && !r.error && !r.truncated))))))
       const batch = writeOnly && !prepare && callsLeft > 2
       const target = Math.max(1, Math.floor((o.outputTokens ?? 6000) * (outputRetry ? 0.28 : 0.5)))
       const diagnostics =
@@ -722,11 +756,15 @@ export async function runAgent(o: Options): Promise<Result> {
                               ? 'The last continue step contained no tools. Request a read or search if needed, or return the completed plan, answer or question now.'
                               : 'The last continue step contained no tools. Use the current results and draft. Send the next tool batch now, using finish for final edits. Do not repeat the plan or announce future work.'
                             : undefined,
-                ...(stalled
+                ...(stalled || finishInspection
                   ? {
-                      nextStep: o.plan
-                        ? 'You repeated prior observations. Use them to deliver the plan or ask a necessary question.'
-                        : 'You repeated prior observations. Use the results now. Submit the actual edits with finish or request only new information.',
+                      nextStep: finishInspection
+                        ? 'Use the source already in context. Stage a concrete edit for the request now. If you cannot make the edit, explain the specific blocker.'
+                        : repeatedCommand
+                          ? 'Use the command result already in results. Make a concrete fix, try a different diagnostic that answers a specific question, or return answer with what you confirmed and what is still unresolved.'
+                          : o.plan
+                            ? 'You repeated prior observations. Use them to deliver the plan or ask a necessary question.'
+                            : 'You repeated prior observations. Use the results now. Submit the actual edits with finish or request only new information.',
                     }
                   : {}),
                 plan,
@@ -884,6 +922,7 @@ export async function runAgent(o: Options): Promise<Result> {
       // Some models announce the plan in a separate turn. Keep the current
       // draft and observations, and allow one correction within the normal limits.
       if (kind === 'continue' && !tools.length) {
+        if (finishInspection) return await stopAfterRepeatedReads()
         if (callsLeft === 1) return await proposal('Agent call limit reached.')
         // A second empty step: check the draft instead of stopping blind, so it is offered as a
         // partial draft when it passes, or stopped with its real errors when it fails.
@@ -917,6 +956,7 @@ export async function runAgent(o: Options): Promise<Result> {
       let failureKey: string | undefined
       // Whether this step did more than re-read files, searches or diffs already in context.
       let fresh = false
+      let reusedCommand = false
       // Set when an edit in this batch was skipped; a finish then waits for the resent edit.
       let skippedEdit = false
       for (const t of tools) {
@@ -927,9 +967,17 @@ export async function runAgent(o: Options): Promise<Result> {
           current && !stage && draftFiles.some((f) => f.path === current.path && f.text === current.text)
         const projectInContext =
           current && projectFiles.some((f) => f.path === current.path && f.text === current.text)
+        const priorCommand =
+          t.tool === 'run_command' &&
+          lastCommand?.draft === draft &&
+          lastCommand.version === draft.version &&
+          lastCommand.result.command === t.command
+            ? lastCommand.result
+            : undefined
         if (
           !draftInContext &&
           !projectInContext &&
+          !priorCommand &&
           !['search_files', 'list_files', 'get_diff'].includes(t.tool)
         )
           fresh = true
@@ -1006,9 +1054,15 @@ export async function runAgent(o: Options): Promise<Result> {
             }
             o.activity('Inspected draft changes')
           } else if (t.tool === 'run_command') {
-            const output = await command(t.command)
-            result = output
-            touched = output.changed
+            if (priorCommand) {
+              result = priorCommand
+              reusedCommand = true
+              o.activity('Reused command result · ' + commandLabel(t.command))
+            } else {
+              const output = await command(t.command)
+              result = output
+              touched = output.changed
+            }
           } else if (t.tool === 'read_logs') {
             ensure(o.readLogs, 'This instant project has no running app. Use the errors field instead.')
             result = await o.readLogs()
@@ -1048,6 +1102,7 @@ export async function runAgent(o: Options): Promise<Result> {
             command: 'command' in t ? t.command : undefined,
             query: 'query' in t ? t.query : undefined,
             ...(t.tool === 'read_file' ? { start: t.start, end: t.end } : {}),
+            ...(priorCommand ? { note: 'Reused the previous result from this draft.' } : {}),
             result,
           })
         } catch (e) {
@@ -1094,8 +1149,20 @@ export async function runAgent(o: Options): Promise<Result> {
           break
         }
       }
-      if (skippedEdit && kind === 'finish') kind = 'continue'
-      if (tools.length && !fresh && !o.plan && ++idle === 2)
+      if (
+        kind === 'finish' &&
+        (skippedEdit || (reusedCommand && !fresh && !draft.changes.length && !message.trim()))
+      )
+        kind = 'continue'
+      if (draft.version !== checkpoint.version) repeatedReads = 0
+      else if (
+        finishInspection &&
+        !failed &&
+        !skippedEdit &&
+        (kind !== 'finish' || !draft.changes.length)
+      )
+        return await stopAfterRepeatedReads()
+      if (tools.length && !fresh && !reusedCommand && !o.plan && ++idle === 2)
         o.activity('Every file Rally asked for is already in its context. Asking for edits only.')
       if (build && stage?.type === 'files') {
         if (!failed) {
@@ -1107,15 +1174,44 @@ export async function runAgent(o: Options): Promise<Result> {
         // A rolled-back batch contributes only its error, never discarded reads.
         const retained = failureKey ? [failureKey] : [...progress]
         const repeated = draft.version === checkpoint.version && retained.every((key) => seen.has(key))
+        if (
+          o.compactContext &&
+          !o.plan &&
+          repeated &&
+          inspection &&
+          tools.some((t) => t.tool === 'read_file')
+        ) {
+          repeatedReads++
+          if (stalled || callsLeft === 1 || !remaining) return await stopAfterRepeatedReads()
+        }
+        const commandLoop = tools.some((t) => t.tool === 'run_command') && (repeated || reusedCommand)
         const first = tools[0]
         const detail = 'path' in first ? first.tool + ' ' + first.path.slice(0, 180) : first.tool
+        if (
+          commandLoop &&
+          !draft.changes.length &&
+          ran.length &&
+          ((stalled && repeated) || callsLeft === 1 || !remaining)
+        )
+          return {
+            kind: 'blocked',
+            stopReason: 'Repeated terminal diagnostics on the same draft.',
+            reply:
+              'Rally stopped after repeating a terminal diagnostic. The issue is still unresolved.\n\n' +
+              'Recent results from the private workspace\n\n' +
+              ran
+                .slice(-4)
+                .map((entry) => '- ' + entry)
+                .join('\n'),
+          }
         if (stalled && repeated)
           return await proposal(
             'The agent repeated prior steps without progress. Last batch began with ' + detail + '.',
           )
         if (repeated)
           o.activity('Repeated request · ' + detail + ' · Asking the model to use existing results')
-        stalled = repeated
+        stalled = repeated || (commandLoop && !fresh)
+        repeatedCommand = stalled && commandLoop
         for (const key of retained) seen.add(key)
         if (remaining === 0) return await proposal('Tool limit reached.')
         continue

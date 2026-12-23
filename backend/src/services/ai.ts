@@ -678,18 +678,21 @@ async function execute(
       resumable: stopped || result.kind === 'partial' || undefined,
       suggestion: result.suggestion,
       plan: result.kind === 'plan',
-      status: stopped
-        ? 'failed'
-        : result.kind === 'ask'
-          ? 'waiting'
-          : result.changes
-            ? 'review'
-            : 'done',
+      status:
+        stopped || result.kind === 'blocked'
+          ? 'failed'
+          : result.kind === 'ask'
+            ? 'waiting'
+            : result.changes
+              ? 'review'
+              : 'done',
     }
     if (stopped) {
       completed.activity = [...post.activity, result.stopReason ?? 'Stopped before finishing.']
       completed.remaining = result.checkOutput
     }
+    if (result.kind === 'blocked' && result.stopReason)
+      completed.activity = [...post.activity, result.stopReason]
     const work = workSummary(result.changes, completed.activity)
     completed.summary = work && (stopped ? 'Unfinished draft, not applied:\n' + work : work)
     completed.digest = digest(completed)
@@ -735,7 +738,7 @@ async function execute(
       await r.run(() =>
         r.put({
           ...post,
-          reply: 'No changes were applied.',
+          reply: !signal.aborted && e instanceof BudgetLimit ? e.message : 'No changes were applied.',
           status: cancelled ? 'cancelled' : 'failed',
         }),
       )

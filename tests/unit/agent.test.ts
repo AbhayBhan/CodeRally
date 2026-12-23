@@ -1223,6 +1223,72 @@ const workspaceOptions = {
     return assert.fail('workspace drafts are not bundled')
   },
 }
+test('compact tasks break repeated file reads even with new terminal results between them', async (t) => {
+  const first = {
+    id: 'settings',
+    path: 'src/settings.ts',
+    folder: false,
+    text: 'export const enabled = false\n' + '// other settings\n'.repeat(620),
+  }
+  const second = {
+    id: 'service',
+    path: 'src/service.ts',
+    folder: false,
+    text: 'export const timeout = 10\n' + '// service details\n'.repeat(620),
+  }
+  const firstRead = { ...read, path: first.path }
+  const secondRead = { ...read, path: second.path }
+  const diagnostic = { tool: 'run_command', command: 'npm run typecheck' }
+  const fix = { ...edit, path: second.path, match: 'timeout = 10', text: 'timeout = 20' }
+
+  for (const recover of [true, false]) {
+    await t.test(recover ? 'stages an edit' : 'stops without another empty-step retry', async () => {
+      const script = [
+        step('continue', [firstRead]),
+        step('continue', [secondRead]),
+        step('continue', [firstRead]),
+        step('continue', [diagnostic]),
+        step('continue', [secondRead]),
+        recover
+          ? step('continue', [fix])
+          : step('continue', [], 'I will update the setting in the next step.'),
+        ...(recover ? [step('finish')] : []),
+      ]
+      const result = await runAgent({
+        ...workspaceOptions,
+        base: [...vite, first, second],
+        scope: [...workspaceOptions.scope, first.id, second.id],
+        calls: 10,
+        context: { request: 'Increase the service timeout' },
+        contextTokens: 12_000,
+        compactContext: true,
+        async runCommand() {
+          return { exitCode: 0, timedOut: false, output: 'OK', seconds: 1, files: [], deletes: [] }
+        },
+        async call(input, writeOnly) {
+          assert.ok(script.length)
+          const state = JSON.parse(input)
+          const response = script.shift()!
+          if (response.tools.includes(fix) || (!recover && !script.length)) {
+            assert.equal(writeOnly, true)
+            assert.match(state.nextStep, /Stage a concrete edit/)
+            assert.match(input, /timeout = 10/)
+          }
+          if (response.kind === 'finish') {
+            assert.equal(writeOnly, false)
+            assert.equal(state.staged[0], second.path)
+          }
+          return response
+        },
+      })
+      assert.equal(script.length, 0)
+      assert.equal(result.kind, recover ? 'finish' : 'blocked')
+      if (recover) assert.match(result.changes![0].after!.text, /timeout = 20/)
+      else assert.match(result.reply, /revisiting the same files/)
+    })
+  }
+})
+
 test('add_package pins the registry version in package.json for workspace projects', async () => {
   const looked: string[] = []
   const events: string[] = []
@@ -1551,6 +1617,78 @@ test('run_command results join the draft and read-only files stay unchanged', as
       /^Ran `npm install dayjs` · exit 0 · 2 s · changed package.json, package-lock.json$/.test(e),
     ),
   )
+})
+
+test('a repeated terminal diagnostic reuses its output and stops with a report', async () => {
+  const diagnostic = { tool: 'run_command', command: 'npm run typecheck' }
+  const output = 'src/App.tsx(9,7): error TS1005'
+  const events: string[] = []
+  let calls = 0
+  let runs = 0
+  const result = await runAgent({
+    ...workspaceOptions,
+    context: { request: 'Fix the error in the terminal' },
+    contextTokens: 12_000,
+    compactContext: true,
+    activity: (s) => events.push(s),
+    async runCommand() {
+      runs++
+      return { exitCode: 1, timedOut: false, output, seconds: 1, files: [], deletes: [] }
+    },
+    async call(input, writeOnly) {
+      calls++
+      if (calls === 3) {
+        const state = JSON.parse(input)
+        assert.equal(writeOnly, false)
+        assert.match(state.nextStep, /try a different diagnostic/)
+        const commands = state.results.filter((r: { tool: string }) => r.tool === 'run_command')
+        assert.equal(commands.length, 1)
+        assert.equal(commands[0].result.output, output)
+        assert.equal(commands[0].note, 'Reused the previous result from this draft.')
+      }
+      return step('continue', [diagnostic])
+    },
+  })
+  assert.equal(calls, 3)
+  assert.equal(runs, 1)
+  assert.equal(result.kind, 'blocked')
+  assert.equal(result.changes, undefined)
+  assert.match(result.reply, /`npm run typecheck` exited 1/)
+  assert.ok(events.some((event) => event.startsWith('Reused command result')))
+})
+
+test('a terminal diagnostic runs again after an intervening command or edit', async () => {
+  const diagnostic = { tool: 'run_command', command: 'npm test' }
+  const install = { tool: 'run_command', command: 'npm install' }
+  const fixture = { path: 'src/math.ts', text: 'export const answer = 41\n', id: 'math', folder: false }
+  const fixed = fixture.text.replace('41', '42')
+  const runs: string[] = []
+  const script = [
+    step('continue', [diagnostic]),
+    step('continue', [diagnostic]),
+    step('continue', [install, diagnostic]),
+    step('finish', [{ tool: 'write_file', path: fixture.path, text: fixed }, diagnostic]),
+  ]
+  const result = await runAgent({
+    ...workspaceOptions,
+    base: [...vite, fixture],
+    scope: [...workspaceOptions.scope, fixture.id],
+    context: { request: 'Fix the test failure in src/math.ts' },
+    contextTokens: 12_000,
+    compactContext: true,
+    async runCommand(files, command) {
+      const text = files.find(({ path }) => path === fixture.path)?.text
+      runs.push(command)
+      const exitCode = command === diagnostic.command && text !== fixed ? 1 : 0
+      return { exitCode, timedOut: false, output: '', seconds: 1, files: [], deletes: [] }
+    },
+    async call() {
+      return script.shift()
+    },
+  })
+  assert.deepEqual(runs, ['npm test', 'npm install', 'npm test', 'npm test'])
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.[0]?.after?.text, fixed)
 })
 
 test('instant projects have no command runner', async () => {
