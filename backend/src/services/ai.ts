@@ -69,6 +69,24 @@ function retryDelay(headers: Headers) {
 }
 
 let active = 0
+class TokenAllowance extends BudgetLimit {
+  constructor(
+    readonly remaining: number,
+    requested: number,
+    shared: boolean,
+  ) {
+    super(
+      (shared ? 'The shared daily AI allowance' : 'Your daily AI allowance') +
+        ' has ' +
+        remaining.toLocaleString('en-US') +
+        ' tokens left. Rally estimated ' +
+        requested.toLocaleString('en-US') +
+        ' tokens for this step. The allowance resets at 00:00 UTC.',
+      429,
+    )
+  }
+}
+
 async function reserve(user: string, cost: number, first: boolean) {
   const day = new Date().toISOString().slice(0, 10)
   const keys = [day + ':' + user, day + ':global']
@@ -80,8 +98,10 @@ async function reserve(user: string, cost: number, first: boolean) {
         { session, upsert: true, returnDocument: 'after' },
       )
       const cap = i ? env.AI_GLOBAL_TOKENS : env.AI_USER_TOKENS
-      if (!row || row.tokens > cap || (!i && row.requests > env.AI_USER_REQUESTS))
-        throw new BudgetLimit('AI allowance reached. Retry at 00:00 UTC.', 429)
+      ensure(row, 'Could not reserve the AI allowance.')
+      if (!i && row.requests > env.AI_USER_REQUESTS)
+        throw new BudgetLimit('Your daily AI request limit is reached. It resets at 00:00 UTC.', 429)
+      if (row.tokens > cap) throw new TokenAllowance(Math.max(0, cap - (row.tokens - cost)), cost, !!i)
       if (row.tokens > cap * 0.85)
         console.warn(JSON.stringify({ event: 'ai_allowance_high', scope: i ? 'global' : 'user' }))
     }
@@ -544,31 +564,28 @@ async function execute(
         const system = stage
           ? stageInstructions(stage, workspace)
           : instructions(plan || prepare, writeOnly, !!context.retry?.editGoal, batch, workspace)
-        const {
-          request: req,
-          body,
-          cost,
-          prompt,
-          input: fittedInput,
-        } = fitRequest(
-          input,
-          (value) =>
-            agentRequest(
-              env.AZURE_OPENAI_ENDPOINT,
-              model,
-              system,
-              value,
-              output,
-              plan || prepare,
-              writeOnly,
-              !!context.retry?.editGoal,
-              batch,
-              stage,
-            ),
-          env.AI_TASK_TOKENS - (post.tokens ?? 0),
-          output,
-          contextLimit,
-        )
+        const taskRemaining = env.AI_TASK_TOKENS - (post.tokens ?? 0)
+        const fit = (available: number) =>
+          fitRequest(
+            input,
+            (value) =>
+              agentRequest(
+                env.AZURE_OPENAI_ENDPOINT,
+                model,
+                system,
+                value,
+                output,
+                plan || prepare,
+                writeOnly,
+                !!context.retry?.editGoal,
+                batch,
+                stage,
+              ),
+            available,
+            output,
+            contextLimit,
+          )
+        let fitted = fit(taskRemaining)
         let inputTokens: number | undefined, cachedTokens: number | undefined
         let settle: Awaited<ReturnType<typeof reserve>> | undefined
         let submitted = false,
@@ -577,16 +594,30 @@ async function execute(
           // Retry only explicit throttling responses. Keep the same reservation
           // and agent step because the rejected request produced no generation.
           for (;;) {
-            const raw = await withModelSlot(cost, async (markSent) => {
+            const raw = await withModelSlot(fitted.cost, async (markSent) => {
               guard()
               const retrying = !!settle
-              settle ??= await reserve(post.actor.id, cost, !post.calls)
+              if (!settle) {
+                try {
+                  settle = await reserve(post.actor.id, fitted.cost, !post.calls)
+                } catch (error) {
+                  if (!(error instanceof TokenAllowance)) throw error
+                  // No request was sent. Drop optional context before making a smaller reservation.
+                  try {
+                    fitted = fit(Math.min(taskRemaining, error.remaining))
+                  } catch (fitError) {
+                    throw fitError instanceof BudgetLimit ? error : fitError
+                  }
+                  settle = await reserve(post.actor.id, fitted.cost, !post.calls)
+                }
+              }
               guard()
               post.calls = (post.calls ?? 0) + 1
               if (retrying) post.retries = (post.retries ?? 0) + 1
               // An interrupted request may have already reached the provider.
               submitted = true
               markSent()
+              const { request: req, body } = fitted
               const response = await fetch(req.url, {
                 method: 'POST',
                 redirect: 'error',
@@ -650,6 +681,7 @@ async function execute(
             if (raw !== undefined) return JSON.parse(raw)
           }
         } finally {
+          const { cost, prompt, input: fittedInput } = fitted
           post.tokens = (post.tokens ?? 0) + (actual ?? (submitted ? cost : 0))
           // Record the largest request: how much of the context window this task used.
           const used = inputTokens ?? (submitted ? prompt : 0)

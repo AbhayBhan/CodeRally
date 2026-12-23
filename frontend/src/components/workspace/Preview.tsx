@@ -135,23 +135,36 @@ function Webview({
   toggle,
   ask,
 }: Pick<Props, 'live' | 'write' | 'standalone' | 'max' | 'toggle' | 'ask'>) {
-  const { runtime: rt } = useLive(live)
+  const { runtime: rt, peer } = useLive(live)
   const frame = useRef<HTMLIFrameElement>(null)
   const [problems, setProblems] = useState<BrowserProblem[]>([])
   const [details, show] = useState(true)
-  const [origin, set] = useState<string>()
+  const [address, setAddress] = useState<{ origin: string; path: string; reload: number }>()
   const [error, fail] = useState('')
   const [size, resize] = useState(0)
   const [reload, refresh] = useState(0)
   const [path, go] = useState('/')
   const [typed, type] = useState('/')
   const serving = rt.state === 'ready' && rt.running && !!rt.port
+  const origin = address?.origin
   useEffect(() => {
-    if (!serving || origin) return
+    if (!serving) return
+    // Reconnecting can mean the backend restarted and lost its issued addresses.
+    let current = true
+    fail('')
     api<{ url: string }>(live.id + '/webview', {})
-      .then((r) => set(r.url))
-      .catch((e) => fail((e as Error).message))
-  }, [serving, origin, live.id])
+      .then(({ url }) => {
+        if (current) setAddress({ origin: url, path, reload })
+      })
+      .catch((e) => {
+        if (!current) return
+        setAddress(undefined)
+        fail((e as Error).message)
+      })
+    return () => {
+      current = false
+    }
+  }, [serving, live.id, peer, path, reload])
   useEffect(() => {
     if (!origin) return
     const listen = (e: MessageEvent) => {
@@ -199,7 +212,7 @@ function Webview({
             const next = '/' + typed.replace(/^\/+/, '')
             go(next)
             type(next)
-            refresh(reload + 1)
+            refresh((n) => n + 1)
           }}
         >
           <input
@@ -212,16 +225,16 @@ function Webview({
         {serving && <small>:{rt.port}</small>}
         <div className="grow" />
         <Sizes size={size} resize={resize} />
-        <Icon label="Reload" onClick={() => refresh(reload + 1)}>
+        <Icon label="Reload" onClick={() => refresh((n) => n + 1)}>
           <RotateCw />
         </Icon>
         {!standalone && (
           <>
-            {origin && serving && (
+            {address && serving && (
               <a
                 className="icon"
                 aria-label="Open preview in new tab"
-                href={origin + path}
+                href={address.origin + address.path}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -235,19 +248,19 @@ function Webview({
         )}
       </header>
       <div className="viewport">
-        {serving && origin ? (
+        {serving && address ? (
           <div className="device" style={{ width: size || '100%' }}>
             <iframe
               ref={frame}
-              key={reload + ':' + rt.port}
+              key={address.reload + ':' + rt.port}
               title="Running app"
-              src={origin + path}
+              src={address.origin + address.path}
               sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
               referrerPolicy="no-referrer"
             />
           </div>
         ) : (
-          <div className="empty">{error || status}</div>
+          <div className="empty">{serving ? error || 'Opening preview…' : status}</div>
         )}
       </div>
       {!!problems.length && serving && (

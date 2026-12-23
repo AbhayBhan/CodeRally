@@ -561,6 +561,31 @@ test('unchanged inspection loops stop with the tool and path after one correctiv
   assert.equal(calls, 3)
 })
 
+test('Plan finalizes from the existing source after a repeated read', async () => {
+  let calls = 0
+  const result = await runAgent({
+    ...options,
+    plan: true,
+    compactContext: true,
+    async call(input, writeOnly) {
+      calls++
+      if (calls < 3) {
+        assert.equal(writeOnly, false)
+        return step('continue', [read])
+      }
+      assert.equal(writeOnly, true)
+      assert.match(JSON.parse(input).nextStep, /deliver the plan/)
+      assert.match(input, /Hello, Rally/)
+      return step('plan', [], 'Change the heading in src/App.tsx and check the preview.')
+    },
+    check: async () => assert.fail('Plan never checks edits'),
+  })
+  assert.equal(calls, 3)
+  assert.equal(result.kind, 'plan')
+  assert.match(result.reply, /Change the heading/)
+  assert.equal(result.changes, undefined)
+})
+
 test('a focused navbar edit can finish in a single request with the current source', async () => {
   const nav = { ...app, id: 'nav', path: 'src/components/Navbar.tsx' }
   let calls = 0
@@ -1240,15 +1265,22 @@ test('compact tasks break repeated file reads even with new terminal results bet
   const secondRead = { ...read, path: second.path }
   const diagnostic = { tool: 'run_command', command: 'npm run typecheck' }
   const fix = { ...edit, path: second.path, match: 'timeout = 10', text: 'timeout = 20' }
+  const dependency = { tool: 'add_package', name: 'dayjs' }
+  const version = '1.11.13'
+  const { withDependency } = await import('../../backend/src/agent/packages.ts')
 
-  for (const recover of [true, false]) {
-    await t.test(recover ? 'stages an edit' : 'stops without another empty-step retry', async () => {
+  for (const scenario of ['edit', 'empty response', 'unchanged dependency']) {
+    await t.test(scenario, async () => {
+      const recover = scenario !== 'empty response'
+      const existingDependency = scenario === 'unchanged dependency'
+      const events: string[] = []
       const script = [
         step('continue', [firstRead]),
         step('continue', [secondRead]),
         step('continue', [firstRead]),
         step('continue', [diagnostic]),
         step('continue', [secondRead]),
+        ...(existingDependency ? [step('continue', [dependency])] : []),
         recover
           ? step('continue', [fix])
           : step('continue', [], 'I will update the setting in the next step.'),
@@ -1256,12 +1288,24 @@ test('compact tasks break repeated file reads even with new terminal results bet
       ]
       const result = await runAgent({
         ...workspaceOptions,
-        base: [...vite, first, second],
+        base: [
+          ...vite.map((file) =>
+            existingDependency && file.path === 'package.json'
+              ? { ...file, text: withDependency(file.text, dependency.name, version) }
+              : file,
+          ),
+          first,
+          second,
+        ],
         scope: [...workspaceOptions.scope, first.id, second.id],
         calls: 10,
         context: { request: 'Increase the service timeout' },
         contextTokens: 12_000,
         compactContext: true,
+        activity: (event) => events.push(event),
+        async resolvePackage() {
+          return version
+        },
         async runCommand() {
           return { exitCode: 0, timedOut: false, output: 'OK', seconds: 1, files: [], deletes: [] }
         },
@@ -1269,9 +1313,18 @@ test('compact tasks break repeated file reads even with new terminal results bet
           assert.ok(script.length)
           const state = JSON.parse(input)
           const response = script.shift()!
-          if (response.tools.includes(fix) || (!recover && !script.length)) {
+          if (
+            response.tools.includes(dependency) ||
+            response.tools.includes(fix) ||
+            (!recover && !script.length)
+          ) {
             assert.equal(writeOnly, true)
-            assert.match(state.nextStep, /Stage a concrete edit/)
+            assert.match(
+              state.nextStep,
+              existingDependency && response.tools.includes(fix)
+                ? /already up to date/
+                : /Stage a concrete edit/,
+            )
             assert.match(input, /timeout = 10/)
           }
           if (response.kind === 'finish') {
@@ -1285,6 +1338,11 @@ test('compact tasks break repeated file reads even with new terminal results bet
       assert.equal(result.kind, recover ? 'finish' : 'blocked')
       if (recover) assert.match(result.changes![0].after!.text, /timeout = 20/)
       else assert.match(result.reply, /revisiting the same files/)
+      if (existingDependency) {
+        assert.equal(result.changes?.length, 1)
+        assert.ok(events.includes('Package already up to date · dayjs'))
+        assert.ok(!events.some((event) => event.startsWith('Added package')))
+      }
     })
   }
 })
@@ -1976,12 +2034,14 @@ test('failed turns stay in the conversation with their outcome but without disca
     status: 'failed',
     reply: 'discarded code',
     activity: ['Unfinished draft failed compilation.'],
+    steps: [{ saw: [{ tool: 'read_file', text: 'discarded file content'.repeat(1000) }] }],
   }
   const done: Post = {
     ...post,
     prompt: 'Explain hooks',
     status: 'done',
     reply: 'Hooks let components keep state.',
+    steps: [{ note: 'Explained useState' }],
   }
   const context = memoryContext({ ...post, prompt: 'And now?' }, [done, failed])
   assert.deepEqual(
@@ -1991,6 +2051,8 @@ test('failed turns stay in the conversation with their outcome but without disca
       ['Explain hooks', 'done', 'Hooks let components keep state.', undefined],
     ],
   )
+  assert.equal(context.recent![0].steps, undefined)
+  assert.deepEqual(context.recent![1].steps, done.steps)
 })
 
 test('read_logs returns the running app status, console and browser errors', async () => {

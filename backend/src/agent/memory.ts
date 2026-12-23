@@ -237,8 +237,8 @@ export function memoryContext(post: Post, recent: Post[], memories: ProjectMemor
           outcome: discarded ? p.activity.at(-1)?.slice(0, 300) : undefined,
           // What the task did: changed files with short diffs, commands and check results.
           work: p.summary,
-          // How it did it, step by step: notes, tools, what they returned and checks.
-          steps: p.steps?.length ? p.steps : undefined,
+          // Completed turns carry their tool observations. Failed attempts carry their outcome.
+          steps: !discarded && p.steps?.length ? p.steps : undefined,
         }
       }),
   }

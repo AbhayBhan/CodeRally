@@ -200,6 +200,7 @@ export async function runAgent(o: Options): Promise<Result> {
   let emptyFinish = false
   // Set when a finish staged only package changes. The next request asks for the code once.
   let packagesOnlyTurn: number | undefined
+  let unchangedPackagesTurn: number | undefined
   // Steps whose tools only re-read what is already in context. Two of them end exploration.
   let idle = 0
   // The latest review of the draft against the request, and the items it found not done.
@@ -632,23 +633,25 @@ export async function runAgent(o: Options): Promise<Result> {
       const callsLeft = o.calls - n
       const completeContext = small && draft.paths.every(fullyRead)
       const finishInspection = repeatedReads >= 2
+      const finishPlan = o.plan && (stalled || callsLeft === 1)
       // On repeated failures give the edit a concrete, visible checklist first.
       // This consumes a normal step, leaving room for the edit and a repair.
       const prepare = retryEdit && !largeBuild && completeContext && n === 0 && callsLeft >= 3
       // Source coverage ends exploration, not implementation. Intermediate
       // batches still need continue, including after an output-limit retry.
       const writeOnly =
-        !o.plan &&
-        (callsLeft === 1 ||
-          finishInspection ||
-          (!repeatedCommand &&
-            (completeContext ||
-              emptyFinish ||
-              idle >= 2 ||
-              ((callsLeft === 2 || stalled) &&
-                (draft.changes.length > 0 ||
-                  results.some((r) => r.tool === 'read_file' && !r.error && !r.truncated))))))
-      const batch = writeOnly && !prepare && callsLeft > 2
+        finishPlan ||
+        (!o.plan &&
+          (callsLeft === 1 ||
+            finishInspection ||
+            (!repeatedCommand &&
+              (completeContext ||
+                emptyFinish ||
+                idle >= 2 ||
+                ((callsLeft === 2 || stalled) &&
+                  (draft.changes.length > 0 ||
+                    results.some((r) => r.tool === 'read_file' && !r.error && !r.truncated)))))))
+      const batch = !o.plan && writeOnly && !prepare && callsLeft > 2
       const target = Math.max(1, Math.floor((o.outputTokens ?? 6000) * (outputRetry ? 0.28 : 0.5)))
       const diagnostics =
         checked === draft.version
@@ -759,7 +762,9 @@ export async function runAgent(o: Options): Promise<Result> {
                 ...(stalled || finishInspection
                   ? {
                       nextStep: finishInspection
-                        ? 'Use the source already in context. Stage a concrete edit for the request now. If you cannot make the edit, explain the specific blocker.'
+                        ? n === unchangedPackagesTurn
+                          ? 'The requested dependencies are already up to date. Use the existing dependencies and stage the source file edits now. If you cannot make an edit, explain the specific blocker.'
+                          : 'Use the source already in context. Stage a concrete edit for the request now. If you cannot make the edit, explain the specific blocker.'
                         : repeatedCommand
                           ? 'Use the command result already in results. Make a concrete fix, try a different diagnostic that answers a specific question, or return answer with what you confirmed and what is still unresolved.'
                           : o.plan
@@ -857,6 +862,12 @@ export async function runAgent(o: Options): Promise<Result> {
         }
       }
       const parsed = (prepare ? stepSchema(true, true, true) : schema).safeParse(response)
+      if (finishPlan && (!parsed.success || parsed.data.kind === 'continue' || parsed.data.tools.length))
+        return {
+          kind: 'blocked',
+          stopReason: 'The model did not return a final planning step.',
+          reply: 'Rally stopped after inspecting the project. The plan is still pending.',
+        }
       ensure(parsed.success, 'Invalid model action for this mode. No changes applied.')
       const { suggestion: note } = parsed.data
       let { kind, tools, message } = parsed.data
@@ -957,6 +968,7 @@ export async function runAgent(o: Options): Promise<Result> {
       // Whether this step did more than re-read files, searches or diffs already in context.
       let fresh = false
       let reusedCommand = false
+      let unchangedPackages = 0
       // Set when an edit in this batch was skipped; a finish then waits for the resent edit.
       let skippedEdit = false
       for (const t of tools) {
@@ -1037,8 +1049,14 @@ export async function runAgent(o: Options): Promise<Result> {
           let skipped = false
           if (t.tool === 'add_package') {
             try {
-              result = draft.addPackage(t.name, await resolvePackage(t.name))
+              const dependency = draft.addPackage(t.name, await resolvePackage(t.name))
+              result = dependency
               touched = ['package.json']
+              if (dependency.unchanged) {
+                unchangedPackages++
+                skipped = true
+                o.activity('Package already up to date · ' + t.name)
+              }
             } catch (e) {
               // Type stubs are deprecated once a package ships its own types. Skip them, keep the batch.
               if (!(e instanceof Deprecated && t.name.startsWith('@types/'))) throw e
@@ -1160,8 +1178,22 @@ export async function runAgent(o: Options): Promise<Result> {
         !failed &&
         !skippedEdit &&
         (kind !== 'finish' || !draft.changes.length)
-      )
+      ) {
+        // Confirming an existing dependency can unblock the source edit without changing the draft.
+        if (
+          unchangedPackages > 0 &&
+          unchangedPackages === tools.length &&
+          unchangedPackagesTurn === undefined &&
+          callsLeft > 1 &&
+          remaining
+        ) {
+          unchangedPackagesTurn = n + 1
+          // The next prompt reports the dependency outcome. Keep the source it needs to edit.
+          results = observations
+          continue
+        }
         return await stopAfterRepeatedReads()
+      }
       if (tools.length && !fresh && !reusedCommand && !o.plan && ++idle === 2)
         o.activity('Every file Rally asked for is already in its context. Asking for edits only.')
       if (build && stage?.type === 'files') {
