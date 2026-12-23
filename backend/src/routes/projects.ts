@@ -9,6 +9,7 @@ import {
   newProject,
   olderHistory,
   olderPosts,
+  projectArchive,
   projectInvites,
 } from '../services/projects.ts'
 import { room } from '../services/room.ts'
@@ -30,6 +31,20 @@ export async function projectRoutes(app: FastifyInstance) {
   app.post('/api/join', async (req) => {
     const user = await authenticate(req.cookies.session)
     return joinProject(user, z.object({ key: linkKey }).parse(req.body).key)
+  })
+
+  app.get<ProjectRoute>('/api/:project/source.zip', async (req, res) => {
+    const user = await authenticate(req.cookies.session)
+    const r = await room(id.parse(req.params.project), user)
+    const { name, bytes } = await projectArchive(r, user)
+    const filename = encodeURIComponent(name).replace(
+      /['()*]/g,
+      (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase(),
+    )
+    return res
+      .type('application/zip')
+      .header('Content-Disposition', `attachment; filename="project.zip"; filename*=UTF-8''${filename}`)
+      .send(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
   })
 
   // Every change to a project arrives here as one validated action.

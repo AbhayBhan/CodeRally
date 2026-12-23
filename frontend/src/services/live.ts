@@ -15,7 +15,7 @@ import {
   type ServerEvent,
   type User,
 } from '@rally/shared'
-import { api } from './api'
+import { api, fetchSourceArchive } from './api'
 
 type Pending = { file: string; path: string; nonce: string; update: string; text: string }
 type State = {
@@ -280,15 +280,22 @@ export class Live {
     }
   }
   text = (id: string) => this.docs.get(id)?.getText('source').toString() ?? ''
+  private async waitForPendingEdits() {
+    if (!this.queue.length) return
+    this.flush()
+    for (let i = 0; i < 100 && this.queue.length && this.connected; i++)
+      await new Promise((r) => setTimeout(r, 50))
+    if (!this.connected || this.queue.length) throw Error('Wait for pending edits to save')
+  }
+  async sourceArchive() {
+    await this.waitForPendingEdits()
+    return fetchSourceArchive(this.id)
+  }
   async act(a: Action) {
     try {
       if (!this.connected) throw Error('Reconnect before submitting changes')
-      if (this.queue.length && !['cancel', 'invite', 'revoke', 'member', 'thread'].includes(a.type)) {
-        this.flush()
-        for (let i = 0; i < 100 && this.queue.length && this.connected; i++)
-          await new Promise((r) => setTimeout(r, 50))
-        if (!this.connected || this.queue.length) throw Error('Wait for pending edits to save')
-      }
+      if (this.queue.length && !['cancel', 'invite', 'revoke', 'member', 'thread'].includes(a.type))
+        await this.waitForPendingEdits()
       return await api<Reply>(this.id + '/action', a)
     } catch (e) {
       this.fail(e)

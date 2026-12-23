@@ -5,6 +5,7 @@
   }
   .faces small,
   .top .run span,
+  .top .download span,
   .top .primary span {
     display: none;
   }

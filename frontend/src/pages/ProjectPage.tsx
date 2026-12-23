@@ -32,6 +32,7 @@ import { Review, type Inspect } from '../components/workspace/Review'
 import { Team } from '../components/workspace/Team'
 import { TerminalPanel } from '../components/workspace/TerminalPanel'
 import { Secrets } from '../components/workspace/Secrets'
+import { downloadFile } from '../utils/download'
 const Editor = lazy(() => import('../components/editor/Editor'))
 type Props = {
   user: User
@@ -64,6 +65,7 @@ export default function ProjectPage({ user, id, shell, theme, toggle, standalone
     [context, attach] = useState<Context>({})
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [cursor, mark] = useState<Partial<Presence>>({})
+  const [downloading, setDownloading] = useState(false)
   const me = p?.members.find((m) => m.id === user.id)
   const owner = me?.role === 'owner',
     write = !!me && me.role !== 'viewer'
@@ -74,6 +76,17 @@ export default function ProjectPage({ user, id, shell, theme, toggle, standalone
     if (!workspace) return void live.act({ type: 'build', run: true })
     showConsole(true)
     void live.act({ type: 'runtime', op: runtime.running ? 'stop' : 'run' })
+  }
+  async function downloadSource() {
+    setDownloading(true)
+    try {
+      const { blob, name } = await live.sourceArchive()
+      downloadFile(blob, name)
+    } catch (error) {
+      live.fail(error)
+    } finally {
+      setDownloading(false)
+    }
   }
   const target = people.find((o) => o.peer === follow)
   const open = useCallback((file: string, line?: number, following = false) => {
@@ -222,13 +235,9 @@ export default function ProjectPage({ user, id, shell, theme, toggle, standalone
           <CloudOff />
           Unsaved · {f.path}
           <button
-            onClick={() => {
-              const a = document.createElement('a')
-              a.href = URL.createObjectURL(new Blob([f.text], { type: 'text/plain' }))
-              a.download = f.path.split('/').at(-1)!
-              a.click()
-              setTimeout(() => URL.revokeObjectURL(a.href), 10000)
-            }}
+            onClick={() =>
+              downloadFile(new Blob([f.text], { type: 'text/plain' }), f.path.split('/').at(-1)!)
+            }
           >
             <Download />
             Save copy
@@ -354,6 +363,16 @@ export default function ProjectPage({ user, id, shell, theme, toggle, standalone
             <span>{workspace && runtime.running ? 'Stop' : 'Run'}</span>
           </button>
         )}
+        <button
+          className="download"
+          aria-label={downloading ? 'Preparing ZIP…' : 'Download ZIP'}
+          title="Download project source"
+          disabled={downloading}
+          onClick={downloadSource}
+        >
+          <Download />
+          <span>{downloading ? 'Preparing ZIP…' : 'Download ZIP'}</span>
+        </button>
         <button className="primary" onClick={() => members(true)} aria-label={owner ? 'Invite' : 'Team'}>
           {owner ? <UserPlus /> : <Users />}
           <span>{owner ? 'Invite' : 'Team'}</span>

@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb'
 import { ensure, type Listing, type Template, type User } from '@rally/shared'
+import { sourceZip, sourceZipName } from '@rally/shared/archive'
 import {
   accounts,
   artifacts,
@@ -58,6 +59,14 @@ export async function joinProject(user: User, key: string) {
 export async function projectInvites(r: Room) {
   const rows = await invites.find({ project: r.id, expires: { $gt: new Date() } }).toArray()
   return rows.map((i) => i.data)
+}
+
+export async function projectArchive(r: Room, user: User) {
+  const { name, files } = await r.run(async () => {
+    r.check(user)
+    return { name: r.data.name, files: r.sources() }
+  })
+  return { name: sourceZipName(name), bytes: sourceZip(files) }
 }
 
 // Earlier history entries, newest first, 30 at a time.

@@ -1,6 +1,7 @@
 // Vite selects this adapter only when serving the local demo: a project that lives in memory.
 import * as Y from 'yjs'
 import { to64, reconcile, type Action, type Post, type Reply } from '@rally/shared'
+import { sourceZip, sourceZipName } from '@rally/shared/archive'
 import { Live as ConnectedLive } from '../services/live.ts'
 import { app, maya, now, sam, sample, sources, unavailable, user } from './data.ts'
 export { useLive } from '../services/live.ts'
@@ -118,6 +119,11 @@ export class Live extends ConnectedLive {
   }
   override async older() {
     return 0
+  }
+  override async sourceArchive() {
+    const project = this.state.project!
+    const bytes = sourceZip(project.items.map((file) => ({ ...file, text: this.text(file.id) })))
+    return { blob: new Blob([bytes], { type: 'application/zip' }), name: sourceZipName(project.name) }
   }
   override async act(a: Action): Promise<Reply | undefined> {
     const project = this.state.project!

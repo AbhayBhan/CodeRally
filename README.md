@@ -5,6 +5,7 @@ Code Rally is a browser workspace where a company's team builds software togethe
 - **Accounts and companies.** Registering creates a company that you own. Invite people by email and role with one-time links. Every member sees every company project, with access set by their company role.
 - **Three templates.** **React · instant** bundles in the browser with no install. **React + Vite** and **Node.js + Express** run in their own Linux workspace with terminals, any npm package and a per-member webview of the running server.
 - **Real-time collaboration.** Yjs and Monaco with named cursors, presence, follow mode, history and undo.
+- **Source downloads.** Choose **Download ZIP** in the project toolbar to save the shared source tree, including nested files and empty folders. The ZIP contains the files in the editor's Explorer.
 - **Rally.** **Chat** answers questions, **Plan** explores and proposes an approach, and **Edit** changes code in a private copy of the project. It runs commands and tests there, checks its draft, has the result reviewed against the request, then delivers one diff for **Review first** or **Auto-apply**. **Comment** messages the team without AI. A task that stops early can **Continue** from its saved draft.
 - **Runtime insight and secrets.** Rally sees the app's console and the team's browser errors. Secrets are encrypted environment variables that the app receives and Rally never sees.
 
