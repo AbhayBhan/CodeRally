@@ -56,7 +56,7 @@ export class Live extends ConnectedLive {
     }
     this.patch({
       peer: 'local',
-      models: ['DeepSeek-V4-Flash', 'gpt-5.4-mini', 'gpt-oss-120b'],
+      models: ['gpt-5.4-mini', 'gpt-oss-120b'],
       status: 'Saved',
       project: {
         id: this.id,

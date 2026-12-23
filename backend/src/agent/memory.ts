@@ -1,4 +1,5 @@
 import { appRequest } from './build-plan.ts'
+import type { Step } from './orchestrator.ts'
 import { randomUUID } from 'node:crypto'
 import {
   ensure,
@@ -152,6 +153,31 @@ function retryContext(post: Post, recent: Post[]) {
   }
 }
 
+// A past task's log for later requests: its notes, tools, command results and checks. The file text
+// it read is left out, because the files have changed since and projectFiles holds them as they are.
+function pastSteps(steps: unknown[] = []) {
+  const kept = (steps as Step[]).map(({ note, tools, saw, check }) => {
+    const commands = (saw as Record<string, any>[] | undefined)?.flatMap((s) =>
+      s.tool === 'run_command' && s.command
+        ? [
+            {
+              command: String(s.command).slice(0, 200),
+              exitCode: s.result?.exitCode,
+              output: String(s.result?.output ?? s.error ?? '').slice(-600) || undefined,
+            },
+          ]
+        : [],
+    )
+    return {
+      note,
+      tools,
+      commands: commands?.length ? commands : undefined,
+      check: check?.slice(0, 600),
+    }
+  })
+  return kept.length ? kept : undefined
+}
+
 export type TaskContext = {
   request: string
   selection?: string
@@ -237,8 +263,8 @@ export function memoryContext(post: Post, recent: Post[], memories: ProjectMemor
           outcome: discarded ? p.activity.at(-1)?.slice(0, 300) : undefined,
           // What the task did: changed files with short diffs, commands and check results.
           work: p.summary,
-          // Completed turns carry their tool observations. Failed attempts carry their outcome.
-          steps: !discarded && p.steps?.length ? p.steps : undefined,
+          // Completed turns carry what they did. Failed attempts carry their outcome.
+          steps: discarded ? undefined : pastSteps(p.steps),
         }
       }),
   }

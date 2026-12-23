@@ -48,33 +48,13 @@ const schema = z
     AI_GLOBAL_TOKENS: count(5000000),
     AI_CONCURRENCY: count(3),
     AI_REQUEST_GAP_MS: z.coerce.number().int().min(0).max(60000).default(5000),
-    AI_MODEL_TPM: z
-      .string()
-      .default('')
-      .transform((value) =>
-        value
-          .split(',')
-          .map((entry) => entry.trim())
-          .filter(Boolean),
-      )
-      .pipe(z.array(z.string().regex(/^[\w.-]+=[1-9]\d*$/, 'Use deployment=tokens per minute')))
-      .transform(
-        (entries) =>
-          new Map(
-            entries.map((entry) => {
-              const [model, tokens] = entry.split('=')
-              return [model, Number(tokens)] as const
-            }),
-          ),
-      )
-      .refine((entries) => [...entries.values()].every(Number.isSafeInteger), 'Invalid model TPM'),
     // Tasks carry the project and the conversation in context, so they take more steps and tokens.
     AI_TASK_CALLS: count(40),
     AI_TASK_TOKENS: count(1500000),
     AI_TASK_SECONDS: count(900),
     AI_TASK_TOOLS: count(120),
     AI_REPAIRS: z.coerce.number().int().min(0).max(5).default(3),
-    // Context windows by deployment, such as DeepSeek-V4-Flash=1000000. Known families have defaults.
+    // Context windows by deployment, such as gpt-5.4-mini=400000. Known families have defaults.
     AI_CONTEXT_WINDOWS: z
       .string()
       .default('')
@@ -89,7 +69,10 @@ const schema = z
       ),
     // Optional cap on input tokens per model call, below the model's window, to bound spend.
     AI_CONTEXT_TOKENS: z.coerce.number().int().positive().optional(),
-    AI_OUTPUT_TOKENS: count(6000),
+    // Output tokens per model call, including the model's reasoning.
+    AI_OUTPUT_TOKENS: count(32000),
+    // How much the model thinks before each step. Azure's own default for GPT-5.4 is none.
+    AI_REASONING_EFFORT: z.enum(['none', 'low', 'medium', 'high']).default('medium'),
     APPLICATIONINSIGHTS_CONNECTION_STRING: z.string().optional(),
     // Project workspaces: terminals, package installs and long-running servers in per-project containers.
     RUNTIME_PROVIDER: z.enum(['none', 'docker']).default('none'),
@@ -132,13 +115,9 @@ export const env = parsed.data
 export function contextWindow(model: string) {
   const configured = env.AI_CONTEXT_WINDOWS[model]
   if (configured) return configured
-  if (/deepseek-v4/i.test(model)) return 1_000_000
   if (/gpt-5/i.test(model)) return 400_000
   if (/gpt-oss/i.test(model)) return 131_072
   return 128_000
-}
-export function modelTpm(model: string) {
-  return env.AI_MODEL_TPM.get(model) ?? (/^deepseek-v4-flash(?:$|-)/i.test(model) ? 20_000 : undefined)
 }
 export const models = [
   ...new Set([env.AZURE_OPENAI_DEPLOYMENT, ...env.AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS]),

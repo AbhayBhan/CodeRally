@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { agentRequest, azureRequest, readAzureStream } from '../../backend/src/agent/azure.ts'
+import {
+  agentRequest,
+  azureRequest,
+  keepOutput,
+  readAzureStream,
+} from '../../backend/src/agent/azure.ts'
 
 function stream(events: unknown[]) {
   return new Response(
@@ -54,20 +59,6 @@ test('GPT-5.4 mini uses streaming Responses with the project edit tool', () => {
   assert.equal(request.body.tools[0].name, 'propose')
   assert.equal(request.body.tools[0].strict, true)
   assert.equal(request.body.parallel_tool_calls, false)
-})
-test('DeepSeek V4 Flash keeps its Azure deployment name and uses structured chat', () => {
-  const request = azureRequest(
-    'https://example.services.ai.azure.com/openai/v1/',
-    'DeepSeek-V4-Flash',
-    'instructions',
-    'input',
-    1000,
-  )
-  assert.equal(request.url, 'https://example.services.ai.azure.com/openai/v1/chat/completions')
-  assert.equal(request.body.model, 'DeepSeek-V4-Flash')
-  assert.ok(request.chat && 'response_format' in request.body)
-  assert.equal(request.body.response_format.json_schema.strict, true)
-  assert.equal(request.body.max_completion_tokens, 1000)
 })
 test('edit text and file contents stay out of chat', async () => {
   const { result, callbacks } = capture()
@@ -141,9 +132,11 @@ test('misplaced patches, whitespace floods and empty edits cannot produce a succ
 })
 
 test('each model sees only permitted tools and streams public text without tool arguments', async () => {
-  for (const model of ['gpt-5.4-mini', 'DeepSeek-V4-Flash', 'gpt-oss-120b']) {
+  for (const model of ['gpt-5.4-mini', 'gpt-oss-120b']) {
     for (const plan of [true, false]) {
-      const request = agentRequest('https://example.com', model, 'instructions', 'context', 500, plan)
+      const request = agentRequest('https://example.com', model, 'instructions', 'context', 500, {
+        plan,
+      })
       const schema = JSON.stringify(request.body)
       assert.equal(request.body.model, model)
       assert.equal(request.chat, model !== 'gpt-5.4-mini')
@@ -208,8 +201,8 @@ test('agent clarifications stay buffered until the server can handle delegated r
 })
 
 test('both Azure adapters reserve final edit requests for mutations or a terminal response', () => {
-  for (const model of ['DeepSeek-V4-Flash', 'gpt-5.4-mini']) {
-    const request = agentRequest('https://example.test', model, 'finish', '{}', 6000, false, true)
+  for (const model of ['gpt-oss-120b', 'gpt-5.4-mini']) {
+    const request = agentRequest('https://example.test', model, 'finish', '{}', 6000, { final: true })
     const schema = JSON.stringify(request.body)
     assert.match(schema, /edit_file/)
     assert.match(schema, /finish/)
@@ -219,43 +212,107 @@ test('both Azure adapters reserve final edit requests for mutations or a termina
 })
 
 test('edit retries cannot terminate with advice alone, while ordinary questions remain available', () => {
-  for (const model of ['DeepSeek-V4-Flash', 'gpt-5.4-mini']) {
+  for (const model of ['gpt-oss-120b', 'gpt-5.4-mini']) {
     for (const final of [true, false]) {
       const retry = JSON.stringify(
-        agentRequest('https://example.test', model, '', '{}', 6000, false, final, true).body,
+        agentRequest('https://example.test', model, '', '{}', 6000, { final, retryEdit: true }).body,
       )
       assert.match(retry, /"finish"/)
       assert.match(retry, /"ask"/)
       assert.doesNotMatch(retry, /"answer"/)
       assert.equal(retry.includes('"continue"'), !final)
       const normal = JSON.stringify(
-        agentRequest('https://example.test', model, '', '{}', 6000, false, final).body,
+        agentRequest('https://example.test', model, '', '{}', 6000, { final }).body,
       )
       assert.match(normal, /"answer"/)
     }
   }
 })
 
-test('complete inspection allows more write batches on both adapters while the final step stays terminal', () => {
-  for (const model of ['DeepSeek-V4-Flash', 'gpt-5.4-mini']) {
-    const schema = (batch?: boolean) =>
-      JSON.stringify(
-        agentRequest('https://example.test', model, '', '{}', 6000, false, true, false, batch).body,
-      )
-    assert.match(schema(true), /"continue"/)
-    assert.match(schema(true), /"finish"/)
-    assert.match(schema(true), /create_file/)
-    assert.doesNotMatch(schema(true), /read_file/)
-    assert.doesNotMatch(schema(), /"continue"/)
+test('a file group request is limited to its own paths on both adapters', () => {
+  for (const model of ['gpt-oss-120b', 'gpt-5.4-mini']) {
     const files = JSON.stringify(
-      agentRequest('https://example.test', model, '', '{}', 6000, false, true, false, undefined, {
-        type: 'files',
-        paths: ['src/Screen.tsx'],
+      agentRequest('https://example.test', model, '', '{}', 6000, {
+        stage: { type: 'files', paths: ['src/Screen.tsx'] },
       }).body,
     )
     assert.match(files, /src\/Screen.tsx/)
     assert.doesNotMatch(files, /delete_file|read_file/)
   }
+})
+
+test('earlier steps are replayed as a conversation in each API format', () => {
+  const turns = [
+    { input: '{"request":"Fix it"}', step: { kind: 'continue', tools: [], message: 'Reading' } },
+    { input: '{"results":[1]}', step: { kind: 'continue', tools: [], message: 'Editing' } },
+  ]
+  // What Azure returned for the first step: its private reasoning, then the call.
+  const returned = [
+    { type: 'reasoning', id: 'rs_1', encrypted_content: 'sealed', summary: [] },
+    { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'rally_step', arguments: '{"a":1}' },
+  ]
+  keepOutput(turns[0].step, returned)
+  const responses = agentRequest('https://example.test', 'gpt-5.4-mini', 'i', '{"results":[2]}', 6000, {
+    turns,
+  }).body as Record<string, any>
+  assert.deepEqual(responses.input, [
+    { role: 'user', content: turns[0].input },
+    ...returned,
+    { type: 'function_call_output', call_id: 'call_1', output: turns[1].input },
+    // A step whose output was not kept is rebuilt from its arguments.
+    {
+      type: 'function_call',
+      call_id: 'step_1',
+      name: 'rally_step',
+      arguments: JSON.stringify(turns[1].step),
+    },
+    { type: 'function_call_output', call_id: 'step_1', output: '{"results":[2]}' },
+  ])
+  const chat = agentRequest('https://example.test', 'gpt-oss-120b', 'i', '{"results":[2]}', 6000, {
+    turns,
+  }).body as Record<string, any>
+  assert.deepEqual(
+    chat.messages.map((m: { role: string }) => m.role),
+    ['system', 'user', 'assistant', 'user', 'assistant', 'user'],
+  )
+  assert.equal(chat.messages[2].content, JSON.stringify(turns[0].step))
+  assert.equal(chat.messages.at(-1).content, '{"results":[2]}')
+})
+
+test('reasoning is requested only from models that support it, in their own format', () => {
+  const body = (model: string, effort?: 'none' | 'medium') =>
+    agentRequest('https://example.test', model, 'i', '{}', 6000, { effort }).body as Record<string, any>
+  assert.deepEqual(body('gpt-5.4-mini', 'medium').reasoning, { effort: 'medium' })
+  assert.deepEqual(body('gpt-5.4-mini', 'medium').include, ['reasoning.encrypted_content'])
+  assert.equal(body('gpt-oss-120b', 'medium').reasoning_effort, 'medium')
+  assert.equal(body('gpt-oss-120b', 'medium').reasoning, undefined)
+  assert.equal(body('gpt-4.1-mini', 'medium').reasoning, undefined)
+  for (const model of ['gpt-5.4-mini', 'gpt-oss-120b'])
+    assert.doesNotMatch(JSON.stringify(body(model, 'none')), /reasoning/)
+})
+
+test('a Responses stream hands back everything a step returned, so reasoning can be replayed', async () => {
+  const raw = JSON.stringify({ kind: 'finish', tools: [], message: '', suggestion: '' })
+  const items = [
+    { type: 'reasoning', id: 'rs_1', encrypted_content: 'sealed', summary: [] },
+    { type: 'function_call', call_id: 'call_1', name: 'rally_step', arguments: raw },
+  ]
+  let output: unknown[] | undefined
+  await readAzureStream(
+    stream([
+      ...items.map((item) => ({ type: 'response.output_item.done', item })),
+      { type: 'response.completed', response: { usage: { total_tokens: 9 } } },
+    ]),
+    false,
+    {
+      ...capture().callbacks,
+      output: (kept) => {
+        output = kept
+      },
+    },
+    true,
+  )
+  assert.deepEqual(output, items)
 })
 
 test('a Responses output limit records billed usage and never executes incomplete tool arguments', async () => {
@@ -273,28 +330,17 @@ test('a Responses output limit records billed usage and never executes incomplet
 })
 
 test('a Chat reply on the Responses API is structured text, not a forced function call', async () => {
-  const request = agentRequest(
-    'https://example.com',
-    'gpt-5.4-mini',
-    'instructions',
-    'context',
-    500,
-    true,
-    false,
-    false,
-    false,
-    { type: 'chat' },
-  )
+  const request = agentRequest('https://example.com', 'gpt-5.4-mini', 'instructions', 'context', 500, {
+    plan: true,
+    stage: { type: 'chat' },
+  })
   const body = request.body as Record<string, unknown>
   assert.equal(request.structured, true)
   assert.equal(body.tools, undefined)
   assert.equal(body.tool_choice, undefined)
   assert.match(JSON.stringify(body.text), /"type":"json_schema"/)
   // Agent steps keep the forced function call.
-  assert.equal(
-    agentRequest('https://example.com', 'gpt-5.4-mini', 'i', 'c', 500, false).structured,
-    false,
-  )
+  assert.equal(agentRequest('https://example.com', 'gpt-5.4-mini', 'i', 'c', 500).structured, false)
   const raw = JSON.stringify({
     kind: 'answer',
     tools: [],

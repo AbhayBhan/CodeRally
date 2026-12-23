@@ -22,16 +22,18 @@ const mutations = [
 ] as const
 const all = z.union([...read, ...mutations, z.strictObject({ tool: z.enum(['get_diff', 'compile']) })])
 export type Tool = z.infer<typeof all>
-export function stepSchema(plan: boolean, writeOnly = false, retryEdit = false, batch?: boolean) {
+// The most text one read_file call returns. A longer file is read in line ranges.
+const readChars = 40_000
+export function stepSchema(plan: boolean, final = false, retryEdit = false) {
   const kinds: ('continue' | 'ask' | 'answer' | 'plan' | 'finish')[] = []
-  if ((!writeOnly || (!plan && batch)) && !(plan && retryEdit)) kinds.push('continue')
+  if (!final) kinds.push('continue')
   kinds.push('ask')
   if (!retryEdit) kinds.push('answer')
   if (plan) kinds.push('plan')
   else kinds.push('finish')
   return z.strictObject({
     kind: z.enum(kinds),
-    tools: z.array(plan ? z.union(read) : writeOnly ? z.union(mutations) : all),
+    tools: z.array(plan ? z.union(read) : final ? z.union(mutations) : all),
     message: z.string(),
     suggestion: z.string(),
   })
@@ -156,12 +158,12 @@ export class Draft {
       ensure(start > 0 && start <= lines.length && end >= start, 'Invalid line range.')
       const part = lines.slice(start - 1, end).join('\n')
       this.inspected.add(name)
-      if (part === current.text && part.length <= 9000) this.complete.add(name)
+      if (part === current.text && part.length <= readChars) this.complete.add(name)
       return {
         start,
         totalLines: lines.length,
-        text: part.slice(0, 9000),
-        truncated: part.length > 9000,
+        text: part.slice(0, readChars),
+        truncated: part.length > readChars,
       }
     }
     // Reading a file never grants write permission, even after a previous tool call.
@@ -196,7 +198,8 @@ export class Draft {
     }
     text = text?.replace(/\r\n?/g, '\n') ?? null
     // Rewriting a file with identical text is harmless. Never let it discard the rest of a batch.
-    if (text === (current?.text ?? null)) return { staged: name, unchanged: true }
+    if (text === (current?.text ?? null))
+      return { path: name, unchanged: true, note: 'Identical to the current file. Nothing changed.' }
     const old = this.draft
     this.draft = new Map(old)
     if (text === null) this.draft.delete(name)
@@ -215,7 +218,7 @@ export class Draft {
       throw e
     }
     this.version++
-    return { staged: name, text: text?.slice(0, 2500) ?? null, truncated: (text?.length ?? 0) > 2500 }
+    return { staged: name }
   }
   // Files a command created, changed or deleted in the private copy join the draft. Read-only
   // files stay unchanged and are reported, like any other edit permission.

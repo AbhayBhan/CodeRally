@@ -2,7 +2,7 @@ import { createParser } from 'eventsource-parser'
 import { z } from 'zod'
 import { ensure } from '@rally/shared'
 import { stepSchema } from './tools.ts'
-import { OutputLimit } from './budget.ts'
+import { OutputLimit, type Turn } from './budget.ts'
 import { stageSchema, type CallStage } from './build-plan.ts'
 import { brokenReply } from './replies.ts'
 
@@ -39,7 +39,7 @@ export function azureRequest(
   maxTokens: number,
 ) {
   const base = endpoint.replace(/\/+$/, '').replace(/\/openai\/v1$/, '')
-  const chat = /^(?:gpt-oss-(?:120b|20b)|deepseek-v4-flash)(?:$|-)/i.test(model)
+  const chat = /^gpt-oss-(?:120b|20b)(?:$|-)/i.test(model)
   const common = { model, stream: true }
   if (chat)
     return {
@@ -89,6 +89,58 @@ export function azureRequest(
   }
 }
 
+// What the model returned for a step besides its arguments, such as encrypted reasoning. Sending it
+// back with the step lets the model continue its own thinking instead of starting over.
+const outputs = new WeakMap<object, unknown[]>()
+export function keepOutput(step: object, items: unknown[]) {
+  outputs.set(step, items)
+}
+
+// The task as a conversation: each message sent to the model, then the step it answered with. On
+// the Responses API a step is a function call, so the next message is that call's output.
+function conversation(turns: Turn[], input: string, chat: boolean) {
+  if (chat)
+    return [
+      ...turns.flatMap((t) => [
+        { role: 'user', content: t.input },
+        { role: 'assistant', content: JSON.stringify(t.step) },
+      ]),
+      { role: 'user', content: input },
+    ]
+  let call: string | undefined
+  const message = (text: string) =>
+    call
+      ? { type: 'function_call_output', call_id: call, output: text }
+      : { role: 'user', content: text }
+  const items: unknown[] = []
+  for (const [i, turn] of turns.entries()) {
+    items.push(message(turn.input))
+    const kept = outputs.get(turn.step) as { type: string; call_id?: string }[] | undefined
+    call = kept?.find((item) => item.type === 'function_call')?.call_id
+    if (kept && call) items.push(...kept)
+    else {
+      call = 'step_' + i
+      items.push({
+        type: 'function_call',
+        call_id: call,
+        name: 'rally_step',
+        arguments: JSON.stringify(turn.step),
+      })
+    }
+  }
+  return [...items, message(input)]
+}
+
+type StepOptions = {
+  plan?: boolean
+  // The task's last step: it must end the task, so it cannot continue or read.
+  final?: boolean
+  retryEdit?: boolean
+  stage?: CallStage
+  turns?: Turn[]
+  effort?: 'none' | 'low' | 'medium' | 'high'
+}
+
 // Keep the same deployment routing for single-turn and agent requests.
 export function agentRequest(
   endpoint: string,
@@ -96,15 +148,11 @@ export function agentRequest(
   instructions: string,
   input: string,
   maxTokens: number,
-  plan: boolean,
-  writeOnly = false,
-  retryEdit = false,
-  batch?: boolean,
-  stage?: CallStage,
+  { plan = false, final, retryEdit, stage, turns = [], effort = 'none' }: StepOptions = {},
 ) {
   const { url, chat } = azureRequest(endpoint, model, instructions, input, maxTokens)
   const { $schema, ...schema } = z.toJSONSchema(
-    stage ? stageSchema(stage) : stepSchema(plan, writeOnly, retryEdit, batch),
+    stage ? stageSchema(stage) : stepSchema(plan, final, retryEdit),
     {
       target: 'draft-7',
       override: ({ jsonSchema }) => {
@@ -117,6 +165,11 @@ export function agentRequest(
   // A Chat reply on the Responses API comes back as JSON text. A forced function call reads to the
   // model as an action, so it acknowledges the question instead of answering it.
   const structured = !chat && stage?.type === 'chat'
+  // Without an explicit effort GPT-5.4 does not reason at all. Other models reject the setting.
+  const reasoning =
+    effort !== 'none' && /^(?:gpt-5|o\d)/i.test(model)
+      ? { reasoning: { effort }, include: ['reasoning.encrypted_content'] }
+      : {}
   return {
     url,
     chat,
@@ -126,10 +179,8 @@ export function agentRequest(
           ...common,
           max_completion_tokens: maxTokens,
           stream_options: { include_usage: true },
-          messages: [
-            { role: 'system', content: instructions },
-            { role: 'user', content: input },
-          ],
+          ...(effort === 'none' ? {} : { reasoning_effort: effort }),
+          messages: [{ role: 'system', content: instructions }, ...conversation(turns, input, true)],
           response_format: {
             type: 'json_schema',
             json_schema: { name: 'rally_step', strict: true, schema },
@@ -138,6 +189,7 @@ export function agentRequest(
       : structured
         ? {
             ...common,
+            ...reasoning,
             store: false,
             max_output_tokens: maxTokens,
             instructions,
@@ -146,10 +198,11 @@ export function agentRequest(
           }
         : {
             ...common,
+            ...reasoning,
             store: false,
             max_output_tokens: maxTokens,
             instructions,
-            input,
+            input: conversation(turns, input, false),
             tools: [{ type: 'function', name: 'rally_step', strict: true, parameters: schema }],
             tool_choice: { type: 'function', name: 'rally_step' },
             parallel_tool_calls: false,
@@ -198,7 +251,13 @@ const event = z.object({
     .object({ usage, incomplete_details: z.object({ reason: z.string() }).nullish() })
     .optional(),
 })
-type Callbacks = { text: (s: string) => void; editing: () => void; usage: (u: Usage) => void }
+type Callbacks = {
+  text: (s: string) => void
+  editing: () => void
+  usage: (u: Usage) => void
+  // Everything the Responses API returned for this step, for keepOutput.
+  output?: (items: unknown[]) => void
+}
 
 // Only stream an answer after an empty files array. Hold code and JSON until
 // validation so a misplaced patch never appears in the chat, even briefly.
@@ -232,6 +291,7 @@ export async function readAzureStream(
     json = '',
     sent = 0,
     editing = false
+  const items: unknown[] = []
   function append(delta: string) {
     json += delta
     if (editing) return
@@ -268,6 +328,7 @@ export async function readAzureStream(
       if (agent && structured && e.type === 'response.output_text.delta' && e.delta) append(e.delta)
       if (!agent && e.type === 'response.output_text.delta' && e.delta) cb.text(e.delta)
       if (e.type === 'response.output_item.added' && e.item?.type === 'function_call') cb.editing()
+      if (e.type === 'response.output_item.done' && e.item) items.push(value.item)
       if (e.type === 'response.output_item.done' && e.item?.type === 'function_call') {
         ensure(
           !raw && e.item.name === (agent ? 'rally_step' : 'propose') && e.item.arguments,
@@ -300,6 +361,7 @@ export async function readAzureStream(
   if (agent) {
     const out = chat || structured ? json : raw
     ensure(out, 'Missing agent response.')
+    if (items.length) cb.output?.(items)
     return out
   }
   if (!chat) return raw

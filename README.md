@@ -103,7 +103,8 @@ The first command builds `rally-workspace:dev` from the `workspace` Dockerfile t
 - **Chat** answers in one request. It already has the project files, the whole conversation, including what earlier tasks read, ran and changed, and recent changes by anyone. It changes nothing.
 - **Plan** can list, search and read files, ask questions and propose an approach. **Implement plan** links the saved plan to a new Edit message.
 - **Edit** works in a private copy of the project. Rally can read every file and edit the files you allow ("N editable"). In workspace projects it can run commands such as `npm install`, builds and tests in that copy; files they change join its draft. Every draft is checked before review: instant projects with the esbuild compiler, workspace projects with their own `typecheck`, `test` and `build` scripts. When you ask for tests, a real new test case must be added. Failures go back to Rally to repair, up to `AI_REPAIRS` times.
-- **Review.** A separate call compares the request with the actual changes and ends the reply with a checklist: ✓ done, ◐ partly, ✗ missing, ⊘ not possible. Missing items go back to Rally once.
+- **Review.** A separate call compares the request with the actual changes and ends the reply with a checklist: ✓ done, ◐ partly, ✗ missing, ⊘ not possible. Missing items go back to Rally once. It reads the code and does not open the app, so check behavior in the preview.
+- **No files changed.** An edit that ends without changing a file is asked for once more, then marked failed. A question answered in Edit mode is tagged **No files changed**.
 - **Review first** waits for an owner or editor to apply or reject the file-by-file diff. **Auto-apply** applies a clean finish at once. Either way the change is merged onto the current files, rechecked if teammates changed them meanwhile, and recorded as one history entry that can be undone. Overlapping edits are never overwritten: the proposal shows both versions for an editor to resolve.
 - **Continue.** A task that stops on a limit or its deadline keeps its draft and is marked **Stopped**. **Continue**, or a message that says "continue", picks it up with the failing checks attached.
 - **Conversations** are listed in the picker newest first, with who is in each and where Rally is working. New conversations are named from their first message by a small GPT-OSS call.
@@ -117,7 +118,7 @@ For multiple deployments on the same Azure resource, set the default and any add
 
 ```dotenv
 AZURE_OPENAI_DEPLOYMENT=gpt-5.4-mini
-AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS=DeepSeek-V4-Flash,gpt-oss-120b
+AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS=gpt-oss-120b
 ```
 
 Owners and editors can switch models next to the file selector in chat. The choice applies to the next AI message and is remembered per account in this browser. Each new reply shows which model handled it. Switching keeps the conversation and shares the same usage limits. Comments go to teammates only.
@@ -128,12 +129,12 @@ Owners and editors can switch models next to the file selector in chat. The choi
 | `PREVIEW_ORIGIN` | Separate shell host, locally `http://127.0.0.1:5174`. Use a different hostname to isolate cookies. |
 | `COMPILER_URL`, `PORT` | Internal compiler origin, locally `http://127.0.0.1:4000`, and API port 3000. Local Vite proxies `/api` including WebSocket upgrades. |
 | `MONGODB_URI`, `MONGODB_DB` | Atlas or a transaction-capable replica set. Use a dedicated database per environment with index, transaction and GridFS access. |
-| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_KEY` | Resource base URL with or without `/openai/v1`, default deployment name and platform key. Code Rally routes `DeepSeek-V4-Flash`, `gpt-oss-120b` and `gpt-oss-20b` to streaming [Chat Completions](https://learn.microsoft.com/en-us/azure/foundry/reference/rest/chat-create-chat-completion) with structured JSON. Other deployment names use Responses with function calls. |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_KEY` | Resource base URL with or without `/openai/v1`, default deployment name and platform key. Code Rally routes `gpt-oss-120b` and `gpt-oss-20b` to streaming [Chat Completions](https://learn.microsoft.com/en-us/azure/foundry/reference/rest/chat-create-chat-completion) with structured JSON. Other deployment names use Responses with function calls. |
 | `AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS` | Optional comma-separated list of other deployments on this resource. In `apps.bicep` supply the names as the `additionalDeployments` array. |
-| `AI_MODEL_TPM` | Optional comma-separated `deployment=tokens` limits, such as `DeepSeek-V4-Flash=20000`. DeepSeek V4 Flash deployment names default to 20,000 TPM. Rally fits each request and queues requests across users using 90% of that quota over a rolling minute. Estimates include reserved output tokens. |
 | `AI_USER_REQUESTS`, `AI_USER_TOKENS`, `AI_GLOBAL_TOKENS` | Daily per-account request and token allowances and global token allowance. They reset at 00:00 UTC. Operators can set `aiAllowanceExempt: true` on a single account document to bypass its personal limits. Its usage still counts toward the global allowance. |
-| `AI_OUTPUT_TOKENS`, `AI_CONCURRENCY`, `AI_PAUSED` | Maximum output per call, simultaneous tasks across the server, and an operator pause switch. Restart after changing environment settings. |
-| `AI_REQUEST_GAP_MS` | Defaults to 5,000 ms between the end of one model response and the next request on the same deployment. Each deployment serves one request at a time, including retries. A longer Azure cooldown takes precedence. Set to 0 to disable the extra pause. For deployments with a TPM limit, queue waits have their own per-call timeout of `AI_TASK_SECONDS` and pause the task's execution timer. |
+| `AI_OUTPUT_TOKENS`, `AI_REASONING_EFFORT` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. Reasoning effort is `none`, `low`, `medium` (default) or `high`, sent to GPT-5 and GPT-OSS deployments. GPT-5.4 mini does not reason at all unless asked. |
+| `AI_CONCURRENCY`, `AI_PAUSED` | Simultaneous tasks across the server and an operator pause switch. Restart after changing environment settings. |
+| `AI_REQUEST_GAP_MS` | Defaults to 5,000 ms between the end of one model response and the next request on the same deployment. Each deployment serves one request at a time, including retries. A longer Azure cooldown takes precedence. Set to 0 to disable the extra pause. |
 | `AI_TASK_CALLS`, `AI_TASK_TOOLS`, `AI_TASK_SECONDS` | Defaults of 40 model steps, 120 tool operations and 900 seconds per task, enough to build a small app from a template. HTTP 429 responses are retried after the provider's wait, up to eight times per task, while the task has time left. |
 | `AI_TASK_TOKENS`, `AI_REPAIRS` | Defaults of 1,500,000 total tokens and three repairs. The server checks a conservative upper bound before each call, so a run can stop below the token limit. Each task counts once toward daily requests. Every model call consumes the shared token allowances. |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | Optional Application Insights export. HTTP metrics use route patterns. Build and usage events go to process logs. |
@@ -191,7 +192,7 @@ E2E_CONTINUE=continue E2E_LOCAL=1 E2E_WORKSPACE=1 E2E_LIVE_AI=1 E2E_CHANNEL=chro
 Set `E2E_AI_MODEL` to an exact deployment name to use the same model for both live edits. The following additional walkthrough makes two billable tasks on the named deployment. It checks a read-only plan, linked implementation with restricted edits, creation of a nested component and real button interactions in the preview.
 
 ```sh
-E2E_LOCAL=1 E2E_CHANNEL=chrome E2E_LIVE_AI=1 E2E_AI_MODEL=DeepSeek-V4-Flash npm run test:e2e -- local-plan.spec.ts
+E2E_LOCAL=1 E2E_CHANNEL=chrome E2E_LIVE_AI=1 E2E_AI_MODEL=gpt-5.4-mini npm run test:e2e -- local-plan.spec.ts
 ```
 
 ### Company walkthrough
@@ -248,8 +249,7 @@ Also run cancellation, revision requests, undo after a later edit, a service res
 2. **Network isolation.** Workspaces must not reach the application, compiler, database or Azure metadata endpoints. Add a token to the compiler service as defense in depth.
 3. **Webview domain.** Serve webviews from a wildcard HTTPS domain such as `*.preview.example.com` and set `RUNTIME_PREVIEW_DOMAIN` and `RUNTIME_PREVIEW_SCHEME=https`.
 4. **Secrets key.** Store `SECRETS_KEY` in Key Vault and pass it to the application.
-5. **Model quota.** Set `AI_MODEL_TPM` to match any constrained deployment and verify that two teammates can complete tasks on the same deployment while sharing its quota.
-6. Validate the Bicep templates, then run the release walkthrough in a development environment.
+5. Validate the Bicep templates, then run the release walkthrough in a development environment.
 
 **Product**
 
@@ -273,7 +273,7 @@ Also run cancellation, revision requests, undo after a later edit, a service res
 - The application uses one leased writer and a serial queue per project. Membership changes close removed connections and abort ineligible AI jobs. A new Container Apps revision fences the old writer. Validate failover and rollback before production.
 - The preview entry is `src/main.tsx`, mounted at `#root`. Supported imports include React and React DOM 19.2.3, `react-dom/client`, `react/jsx-runtime`, relative TS, TSX, JS, JSX, JSON, CSS, SVG and TXT. Source is LF text. React · instant projects cannot add dependencies or plugins. Workspace projects use `package.json` and run any toolchain.
 - Limits are 600 files and folders, 1 MB per file, 4 MB of project text and 5 MB per compiled artifact. The compiler accepts two jobs per replica with a ten-second child deadline. Previous artifacts become eligible for cleanup after an hour. Deleting a project immediately removes application access.
-- Every request carries the conversation first, so Azure can cache it, then the project files, recent changes and project memory, sized to the model's context window: 400k tokens for GPT-5.4 mini, 1M for DeepSeek V4 Flash and 131k for GPT-OSS 120B, configurable with `AI_CONTEXT_WINDOWS` and capped per request with `AI_CONTEXT_TOKENS`. Each earlier task in the conversation brings its working log: notes, tool calls, results and checks. Project files use at most half of a request and a task's own tool results a quarter. Lockfiles stay out, and very large projects send the files named in the request first. When a request would not fit, the oldest working logs go first, then the oldest turns. Each reply shows the context it used, and the composer shows a meter for the current conversation. Keep secrets out of project files. A draft can change up to 24 files. A complete proposal commits atomically. Any conflict holds the set for review.
+- Every request carries the conversation first, so Azure can cache it, then the project files, recent changes and project memory, sized to the model's context window: 400k tokens for GPT-5.4 mini and 131k for GPT-OSS 120B, configurable with `AI_CONTEXT_WINDOWS` and capped per request with `AI_CONTEXT_TOKENS`. Within a task, every step continues the same conversation, so the model sees its own earlier steps. Each earlier task brings a short log: notes, tool calls, command output and checks, without the file text it read. Project files use at most half of a request and a task's own tool results a quarter. Lockfiles stay out, and very large projects send the files named in the request first. When a request would not fit, the oldest working logs go first, then the oldest turns. Each reply shows the context it used, and the composer shows a meter for the current conversation. Keep secrets out of project files. A draft can change up to 24 files. A complete proposal commits atomically. Any conflict holds the set for review.
 - History stores before and after text for each saved change. Benchmark storage and set retention and backup policies before operating at scale.
 
 ## Azure

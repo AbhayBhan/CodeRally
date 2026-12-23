@@ -1,5 +1,8 @@
 import { bytes, Problem } from '@rally/shared'
 
+// One finished exchange of a task: the message sent to the model and the step it returned.
+export type Turn = { input: string; step: object }
+
 export class BudgetLimit extends Problem {}
 export class OutputLimit extends Problem {
   constructor() {
@@ -21,21 +24,23 @@ export const estimateTokens = (text: string) => Math.ceil(bytes(text) / 3)
 // Fit one model request within the task's remaining tokens and the per-call context limit.
 // The estimate covers the serialized instructions, tools and input, including JSON escaping.
 // Older conversation goes first, then tool observations. Project files are sized before the
-// task starts and stay, because the agent edits them without reading them again.
+// task starts and stay, because the agent edits them without reading them again. The task's own
+// steps in turns stay whole; only the message that opened the task shrinks.
 export function fitRequest<T extends { body: unknown }>(
   input: string,
-  make: (value: string) => T,
+  make: (value: string, turns: Turn[]) => T,
   available: number,
   output: number,
   contextLimit = 24_000,
+  turns: Turn[] = [],
 ) {
-  const context = JSON.parse(input)
+  const context = JSON.parse(turns[0]?.input ?? input)
   for (;;) {
-    const request = make(input)
+    const request = make(input, turns)
     const body = JSON.stringify(request.body)
     const prompt = estimateTokens(body) + 512
     const cost = prompt + output
-    if (cost <= available && cost <= contextLimit) return { request, body, cost, prompt, input }
+    if (cost <= available && cost <= contextLimit) return { request, body, cost, prompt, input, turns }
     // Bytes to remove, at three bytes per token, so long conversations shrink in one pass.
     let over = Math.max(cost - available, prompt + output - contextLimit) * 3
     const logged = (context.recent ?? []).filter((t: { steps?: unknown }) => t.steps)
@@ -53,15 +58,22 @@ export function fitRequest<T extends { body: unknown }>(
     else if (context.results?.length > 1) trimResults(context.results, context.focus)
     else if (context.projectGuidance?.length > 1) context.projectGuidance.pop()
     else throw new BudgetLimit('Task token or context limit reached. Narrow the request.')
-    input = JSON.stringify(context)
+    const opening = JSON.stringify(context)
+    if (turns.length) turns = [{ ...turns[0], input: opening }, ...turns.slice(1)]
+    else input = opening
   }
 }
 
-// Split a request's measured input tokens across its parts, in proportion to their text.
-export function contextParts(system: string, input: string, used: number) {
+// Split a request's measured input tokens across its parts, in proportion to their text. The
+// message that opened the task holds the files and conversation; every later one is work.
+export function contextParts(system: string, input: string, used: number, turns: Turn[] = []) {
+  const opening = turns[0]?.input ?? input
+  const steps = turns.length
+    ? input.length + JSON.stringify(turns).length - JSON.stringify(opening).length
+    : 0
   let data: Record<string, unknown> = {}
   try {
-    data = JSON.parse(input)
+    data = JSON.parse(opening)
   } catch {}
   const size = (keys: string[]) =>
     keys.reduce((n, k) => n + (data[k] === undefined ? 0 : JSON.stringify(data[k]).length), 0)
@@ -78,19 +90,11 @@ export function contextParts(system: string, input: string, used: number) {
     'selection',
     'errors',
   ])
-  const work = size([
-    'draftFiles',
-    'results',
-    'diagnostics',
-    'staged',
-    'plan',
-    'lastProgress',
-    'packages',
-    'modules',
-    'revision',
-  ])
-  const other = Math.max(0, input.length - files - conversation - work)
-  const scale = used / Math.max(1, system.length + input.length)
+  const work =
+    steps +
+    size(['draftFiles', 'results', 'diagnostics', 'staged', 'soFar', 'packages', 'modules', 'revision'])
+  const other = Math.max(0, opening.length + steps - files - conversation - work)
+  const scale = used / Math.max(1, system.length + opening.length + steps)
   const share = (n: number) => Math.round(n * scale)
   return {
     instructions: share(system.length),

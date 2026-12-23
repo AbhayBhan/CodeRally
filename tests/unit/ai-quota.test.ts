@@ -4,7 +4,6 @@ import { test, type TestContext } from 'node:test'
 import { Collection } from 'mongodb'
 import type { Post, Source, User } from '@rally/shared'
 import type { Room } from '../../backend/src/services/room.ts'
-import { estimateTokens } from '../../backend/src/agent/budget.ts'
 
 Object.assign(process.env, {
   APP_ORIGIN: 'http://localhost:5173',
@@ -13,9 +12,8 @@ Object.assign(process.env, {
   MONGODB_URI: 'mongodb://127.0.0.1:27017',
   AZURE_OPENAI_ENDPOINT: 'https://example.invalid',
   AZURE_OPENAI_KEY: 'test',
-  AZURE_OPENAI_DEPLOYMENT: 'DeepSeek-V4-Flash',
+  AZURE_OPENAI_DEPLOYMENT: 'gpt-oss-120b',
   AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS: '',
-  AI_MODEL_TPM: '',
   AI_USER_REQUESTS: '40',
   AI_USER_TOKENS: '500000',
   AI_GLOBAL_TOKENS: '5000000',
@@ -41,7 +39,7 @@ function mockStore(t: TestContext) {
   )
 }
 
-test('two customers finish on the same 20k deployment with bounded requests and paced turns', async (t) => {
+test('two customers share one deployment, one request at a time in turn', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
   mockStore(t)
   t.mock.method(accounts, 'findOne', async () => null)
@@ -56,7 +54,7 @@ test('two customers finish on the same 20k deployment with bounded requests and 
   }))
   const completed: Post[] = []
   const events: string[] = []
-  const requests: { at: number; cost: number; prompt: string }[] = []
+  const requests: { at: number; prompt: string }[] = []
   const response = (step: object) =>
     new Response(
       'data: ' +
@@ -68,13 +66,10 @@ test('two customers finish on the same 20k deployment with bounded requests and 
     )
   let finishFirst!: () => void
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
-    const body = String(init.body)
-    const request = JSON.parse(body)
-    const context = JSON.parse(request.messages[1].content)
+    const { messages } = JSON.parse(String(init.body))
     requests.push({
       at: Date.now(),
-      cost: estimateTokens(body) + 512 + request.max_completion_tokens,
-      prompt: context.request,
+      prompt: JSON.parse(messages[1].content).request,
     })
     if (requests.length === 1)
       await new Promise<void>((resolve) => {
@@ -82,7 +77,7 @@ test('two customers finish on the same 20k deployment with bounded requests and 
       })
     init.signal?.throwIfAborted()
     return response(
-      context.results.length
+      messages.length > 2
         ? {
             kind: 'plan',
             tools: [],
@@ -130,24 +125,15 @@ test('two customers finish on the same 20k deployment with bounded requests and 
   assert.equal(requests.length, 1)
   finishFirst()
   await setImmediate()
-  assert.ok(events.some((message) => message.startsWith('Waiting for model token capacity')))
-
-  t.mock.timers.tick(59_999)
-  await setImmediate()
-  assert.equal(requests.length, 1)
-  t.mock.timers.tick(1)
-  await setImmediate()
+  assert.ok(events.includes('Waiting for the current model request to finish'))
+  // The other customer goes next, one gap after the first response ends.
+  for (let turn = 0; turn < 3; turn++) {
+    t.mock.timers.tick(5_000)
+    await setImmediate()
+  }
   assert.deepEqual(
     requests.map((request) => request.at),
-    [0, 60_000],
-  )
-  t.mock.timers.tick(60_000)
-  await setImmediate()
-  t.mock.timers.tick(60_000)
-  await setImmediate()
-  assert.deepEqual(
-    requests.map((request) => request.at),
-    [0, 60_000, 120_000, 180_000],
+    [0, 5_000, 10_000, 15_000],
   )
   assert.deepEqual(
     requests.map((request) => request.prompt),
@@ -158,7 +144,6 @@ test('two customers finish on the same 20k deployment with bounded requests and 
       'Plan changes to focused.ts for Second',
     ],
   )
-  assert.ok(requests.every((request) => request.cost > 9_000 && request.cost <= 18_000))
   assert.deepEqual(
     completed.map((post) => post.status),
     ['done', 'done'],

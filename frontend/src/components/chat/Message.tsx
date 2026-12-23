@@ -30,6 +30,8 @@ export function Message({
   const running = post.status === 'running'
   // A task that stopped before finishing keeps its draft until someone continues it.
   const stopped = post.resumable && post.status === 'failed'
+  // An edit request can end with an answer. "done" alone would read as if files had changed.
+  const answered = (post.mode === 'review' || post.mode === 'auto') && post.status === 'done'
   return (
     <article>
       <div className="row by">
@@ -84,7 +86,9 @@ export function Message({
                   ? 'Partial · Review'
                   : post.status === 'waiting'
                     ? 'Waiting for input'
-                    : post.status}
+                    : answered
+                      ? 'No files changed'
+                      : post.status}
             </span>
             {running && user.id === live.user.id && (
               <Icon label="Stop request" onClick={() => live.act({ type: 'cancel', id: post.id })}>

@@ -10,7 +10,7 @@ import {
 import { brokenReply } from './replies.ts'
 import { Draft, stepSchema, type Tool } from './tools.ts'
 import { fingerprint, type Check } from './compile.ts'
-import { BudgetLimit, OutputLimit, estimateTokens, trimResults } from './budget.ts'
+import { BudgetLimit, OutputLimit, estimateTokens, trimResults, type Turn } from './budget.ts'
 import { Deprecated } from './packages.ts'
 import { focusPaths, type TaskContext } from './memory.ts'
 import {
@@ -23,14 +23,9 @@ import {
   type CallStage,
   type Stage,
 } from './build-plan.ts'
-import {
-  announcesWork,
-  firstError,
-  promisesMore,
-  readsForQuestion,
-  requestsFileRead,
-} from './heuristics.ts'
+import { firstError, promisesMore, readsForQuestion, requestsFileRead } from './heuristics.ts'
 
+const readTools = new Set<string>(['read_file', 'list_files', 'search_files', 'get_diff', 'read_logs'])
 const lockfile = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/
 
 type CommandOutput = {
@@ -63,6 +58,13 @@ type Result = {
 export type Step = { note?: string; tools?: string[]; saw?: unknown[]; check?: string }
 // A task's log stays under this many characters; the oldest steps go first.
 const stepLogChars = 150_000
+// One tool result sent to the model, in characters of JSON. Longer results are cut.
+const resultChars = 60_000
+// A task's conversation above this many tokens starts over from its current draft, because every
+// step sends the whole conversation again. Smaller context windows reach their own limit first.
+const maxTurnTokens = 120_000
+// Room for the instructions and the step schema in each request.
+const promptTokens = 10_000
 type Options = {
   plan: boolean
   base: Source[]
@@ -71,12 +73,11 @@ type Options = {
   calls: number
   tools: number
   repairs: number
+  // Send input as the next message of the conversation in turns. final marks a step that must end
+  // the task. A stage is a separate call with its own response format and no earlier turns.
   call: (
     input: string,
-    writeOnly: boolean,
-    prepare: boolean,
-    batch?: boolean,
-    stage?: CallStage,
+    options: { final: boolean; stage?: CallStage; turns: Turn[] },
   ) => Promise<unknown>
   outputTokens?: number
   check: Check
@@ -85,9 +86,7 @@ type Options = {
   // Answer in one call without tools.
   chat?: boolean
   // Input tokens allowed per model call. Project files may use half of it.
-  contextTokens?: number
-  // Low-TPM deployments keep room for draft files, tool output and instructions in each call.
-  compactContext?: boolean
+  contextTokens: number
   // Workspace projects only: the current published version of an npm package.
   resolvePackage?: (name: string) => Promise<string>
   // Workspace projects only: the app's current status, console output and browser errors.
@@ -120,22 +119,20 @@ export async function runAgent(o: Options): Promise<Result> {
   // too large, the files named in the request come first, then smaller files, within half the
   // request limit. Sorted by path, they form a stable prefix that providers can cache.
   const projectFiles: { path: string; text: string }[] = []
-  if (o.contextTokens) {
-    let budget = Math.floor(o.contextTokens * (o.compactContext ? 0.3 : 0.5))
-    const files = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
-    files.sort(
-      (a, b) =>
-        Number(focus.includes(b.path)) - Number(focus.includes(a.path)) || a.text.length - b.text.length,
-    )
-    for (const f of files) {
-      const size = estimateTokens(f.text) + 16
-      if (size > budget) continue
-      budget -= size
-      projectFiles.push({ path: f.path, text: f.text })
-    }
-    projectFiles.sort((a, b) => a.path.localeCompare(b.path))
-    draft.know(projectFiles.map((f) => f.path))
+  let fileBudget = Math.floor(o.contextTokens * 0.5)
+  const files = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
+  files.sort(
+    (a, b) =>
+      Number(focus.includes(b.path)) - Number(focus.includes(a.path)) || a.text.length - b.text.length,
+  )
+  for (const f of files) {
+    const size = estimateTokens(f.text) + 16
+    if (size > fileBudget) continue
+    fileBudget -= size
+    projectFiles.push({ path: f.path, text: f.text })
   }
+  projectFiles.sort((a, b) => a.path.localeCompare(b.path))
+  draft.know(projectFiles.map((f) => f.path))
   const inContext = (files: { path: string; text: string }[]) => (files.length ? files : undefined)
   if (o.resume?.length && !o.plan && !o.chat) {
     const skipped = draft.restore(o.resume)
@@ -157,10 +154,7 @@ export async function runAgent(o: Options): Promise<Result> {
         ...o.context,
         paths: draft.paths,
       }),
-      false,
-      false,
-      false,
-      { type: 'chat' },
+      { final: false, stage: { type: 'chat' }, turns: [] },
     )
     o.guard()
     const parsed = stageSchema({ type: 'chat' }).safeParse(response)
@@ -177,12 +171,13 @@ export async function runAgent(o: Options): Promise<Result> {
       suggestion: parsed.data.suggestion.trim() || undefined,
     }
   }
+  // The task so far as a conversation: each message and the step the model answered with. The model
+  // sees its own work and what every tool returned, so it builds on earlier steps.
+  let turns: Turn[] = []
+  // What the last step's tools returned. The next message sends it once.
   let results: { tool: string; path?: string; [key: string]: unknown }[] = []
-  // Keep a quarter of the input budget for tool results, with a 26 KB floor on larger models.
-  const resultBytes = Math.max(
-    o.compactContext ? 0 : 26_000,
-    Math.floor((o.contextTokens ?? 0) * 0.25) * 3,
-  )
+  let omitted = 0
+  const resultBytes = Math.min(150_000, Math.max(26_000, Math.floor(o.contextTokens * 0.25) * 3))
   let plan = '',
     remaining = o.tools,
     attempts = 0,
@@ -195,66 +190,38 @@ export async function runAgent(o: Options): Promise<Result> {
   }
   let suggestion: string | undefined
   let builds = 0
+  // What the model should do differently in its next step. Sent until a step comes back.
+  let correction: string | undefined
   let recoveredRead = false
-  let retryTurn: number | undefined
-  let emptyFinish = false
-  // Set when a finish staged only package changes. The next request asks for the code once.
-  let packagesOnlyTurn: number | undefined
-  let unchangedPackagesTurn: number | undefined
-  // Steps whose tools only re-read what is already in context. Two of them end exploration.
+  // Set after a step without tools, until one edits or runs something.
+  let retried = false
+  // Set when a finish changed nothing. Asked once per task.
+  let askedForEdits = false
+  // Whether a step tried to edit files, even if the text came out identical.
+  let attempted = false
+  // Set when a finish staged only package changes. Asked once per task.
+  let askedForCode = false
+  // Consecutive steps whose tools only re-read what is already in context.
   let idle = 0
   // The latest review of the draft against the request, and the items it found not done.
   let reviews = 0,
-    reviewed = -1,
-    reviewTurn: number | undefined
+    reviewed = -1
   let verdict: { item: string; status: string; note: string }[] | undefined
-  let gaps: { item: string; note: string }[] = []
-  // Set when a finish said work remains. The next request asks for the rest, at most three times.
-  let unfinishedTurn: number | undefined
+  // How often a finish said work remains. The next request asks for the rest, at most three times.
   let unfinished = 0
-  let outputRetry = false
+  // Consecutive responses cut off at the output limit. Each retry asks for a smaller batch.
+  let overflows = 0
   let progressNote = ''
+  const notes: string[] = []
   // The model's note on a finish with edits: what changed and what it left out.
   let finishNote = ''
-  // Only stop consecutive unproductive turns. A repeated read can be needed
-  // after earlier results have been trimmed, and can accompany a useful edit.
+  // Set when a step repeated earlier ones without changing the draft. A second one stops the task.
   let stalled = false
-  let repeatedCommand = false
-  // Pacing keeps requests within the minute quota, so repeated reads can otherwise alternate
-  // with new observations until the daily allowance runs out. Reset only after a draft edit.
-  let repeatedReads = 0
   const seen = new Set<string>()
   function remember(value: (typeof results)[number]) {
-    // Refresh a repeated observation without paying to send two copies.
     const item = JSON.stringify(value)
-    const fullRead =
-      value.tool === 'read_file' &&
-      (value.start === 0 || value.start === 1) &&
-      value.end === 0 &&
-      item.length <= 12000 &&
-      typeof value.result === 'object' &&
-      value.result !== null &&
-      'truncated' in value.result &&
-      value.result.truncated === false
-    if (
-      value.tool === 'read_file' ||
-      value.tool === 'search_files' ||
-      value.tool === 'list_files' ||
-      value.tool === 'get_diff' ||
-      value.tool === 'read_logs' ||
-      value.tool === 'compile'
-    ) {
-      results = results.filter(
-        (r) =>
-          r.tool !== value.tool ||
-          r.path !== value.path ||
-          (!fullRead && (r.start !== value.start || r.end !== value.end || r.query !== value.query)),
-      )
-    } else if (value.tool === 'run_command') {
-      results = results.filter((r) => r.tool !== value.tool || r.command !== value.command)
-    }
     results.push(
-      item.length > 12000
+      item.length > resultChars
         ? {
             tool: value.tool,
             path: value.path,
@@ -262,17 +229,19 @@ export async function runAgent(o: Options): Promise<Result> {
             end: value.end,
             query: value.query,
             command: value.command,
-            excerpt: item.slice(0, 11500),
+            excerpt: item.slice(0, resultChars - 500),
             truncated: true,
           }
         : value,
     )
-    while (results.length > 1 && bytes(JSON.stringify(results)) > resultBytes)
+    while (results.length > 1 && bytes(JSON.stringify(results)) > resultBytes) {
       trimResults(results, focus)
+      omitted++
+    }
     log(value)
   }
-  // The working log: what each step said, called, saw and checked. Writes keep only their path,
-  // because the files themselves are in context; long results are cut.
+  // The working log: what each step said, called, saw and checked. Writes keep only their path and
+  // whether they changed anything; long results are cut.
   let step: Step | undefined
   let logged = 0
   function record(entry: Step) {
@@ -288,7 +257,11 @@ export async function runAgent(o: Options): Promise<Result> {
       ? {
           tool: value.tool,
           path: value.path,
-          ...(value.error ? { error: value.error } : { staged: true }),
+          ...(value.error
+            ? { error: value.error }
+            : (value.result as { unchanged?: boolean })?.unchanged
+              ? { unchanged: true }
+              : { staged: true }),
         }
       : JSON.stringify(value).length <= 6000
         ? value
@@ -309,18 +282,18 @@ export async function runAgent(o: Options): Promise<Result> {
   let lastCheck: string | undefined
   const ran: string[] = []
   const commandLabel = (text: string) => '`' + text.replace(/\s+/g, ' ').slice(0, 120) + '`'
-  // A different command can change the private environment even if no tracked files change.
-  // Keep only the last completed check and bind it to the exact draft it inspected.
-  let lastCommand: { draft: Draft; version: number; result: CommandObservation } | undefined
   let commands = 0
   async function command(text: string): Promise<CommandObservation> {
     ensure(
       o.runCommand,
       'This instant project has no workspace for commands. Suggest starting a React + Vite project.',
     )
+    ensure(
+      text.trim() && text.length <= 4000,
+      'Commands are limited to 4,000 characters. Change files with edit_file or write_file instead.',
+    )
     ensure(++commands <= 8, 'Command limit reached for this task. Finish with the current draft.')
     o.guard()
-    lastCommand = undefined
     const shown = commandLabel(text)
     o.activity('Running ' + shown)
     const r = await o.runCommand(
@@ -344,7 +317,7 @@ export async function runAgent(o: Options): Promise<Result> {
             (changed.length > 4 ? ' +' + (changed.length - 4) : '')
           : ''),
     )
-    const result = {
+    return {
       command: text,
       exitCode: r.exitCode,
       timedOut: r.timedOut,
@@ -353,9 +326,6 @@ export async function runAgent(o: Options): Promise<Result> {
       changed,
       rejected: rejected.length ? rejected : undefined,
     }
-    if (!r.timedOut && r.exitCode !== null && !r.files.length && !r.deletes.length)
-      lastCommand = { draft, version: draft.version, result }
-    return result
   }
   function resolvePackage(name: string) {
     ensure(
@@ -387,7 +357,6 @@ export async function runAgent(o: Options): Promise<Result> {
     o.guard()
     o.activity(command ? 'Checking a private copy · ' + command : 'Compiling private draft')
     const changed = draft.changes.flatMap((c) => (c.after && !c.after.folder ? [c.after.path] : []))
-    if (command) lastCommand = undefined
     errors = (await o.check(draft.sources, changed)).slice(0, 5)
     o.guard()
     checked = draft.version
@@ -449,21 +418,11 @@ export async function runAgent(o: Options): Promise<Result> {
         checklist(),
     }
   }
-  async function stopAfterRepeatedReads(): Promise<Result> {
-    const reason = 'Rally repeatedly inspected the same files without advancing the draft.'
-    if (draft.changes.length) return await proposal(reason)
-    return {
-      kind: 'blocked',
-      stopReason: reason,
-      reply:
-        'Rally inspected the project but got stuck revisiting the same files. The requested change is still open.',
-    }
-  }
   // The latest review as a Markdown list, when it describes the current draft.
   function checklist() {
     if (!verdict || reviewed !== draft.version) return ''
     return (
-      '\n\n**Checked against your request**\n' +
+      '\n\n**Checked against your request** (from the code; the app was not opened)\n' +
       verdict
         .map((i) => '- ' + (marks[i.status] ?? '•') + ' ' + i.item + (i.note ? ' — ' + i.note : ''))
         .join('\n')
@@ -473,7 +432,7 @@ export async function runAgent(o: Options): Promise<Result> {
   async function review() {
     reviews++
     o.activity('Reviewing the draft against the request')
-    let room = o.compactContext ? Math.floor((o.contextTokens ?? 0) * 1.5) : 40_000
+    let room = 100_000
     const changes = draft.changes.flatMap(({ before, after }): Record<string, unknown>[] => {
       const file = (after ?? before)!
       if (file.folder || lockfile.test(file.path) || room <= 0) return []
@@ -482,7 +441,7 @@ export async function runAgent(o: Options): Promise<Result> {
         room -= part.length
         return part
       }
-      if (!before) return [{ path: file.path, created: cut(after!.text, 8000) }]
+      if (!before) return [{ path: file.path, created: cut(after!.text, 20_000) }]
       if (!after) return [{ path: file.path, deleted: true }]
       const { removed, added } = lineChanges(before.text, after.text)
       // The full new text shows where changes sit, such as a list under an unchanged heading.
@@ -491,7 +450,7 @@ export async function runAgent(o: Options): Promise<Result> {
           path: file.path,
           removed: cut(removed.map((l) => '-' + l).join('\n'), 3000),
           added: cut(added.map((l) => '+' + l).join('\n'), 6000),
-          now: cut(after.text, 8000),
+          now: cut(after.text, 20_000),
         },
       ]
     })
@@ -502,10 +461,7 @@ export async function runAgent(o: Options): Promise<Result> {
           changes,
           checks: lastCheck ? lastCheck + ' passed' : checked === draft.version ? 'passed' : 'not run',
         }),
-        false,
-        false,
-        false,
-        { type: 'review' },
+        { final: false, stage: { type: 'review' }, turns: [] },
       )
       o.guard()
       const parsed = reviewSchema.safeParse(response)
@@ -549,54 +505,89 @@ export async function runAgent(o: Options): Promise<Result> {
         ' Press Continue or say "continue" to pick up from this draft.',
     }
   }
-  // Read through the draft so permissions, tool limits and cache invalidation
-  // work the same way as for model-requested reads.
-  function inspect(path: string) {
-    o.guard()
-    remaining--
-    const tool = { tool: 'read_file', path, start: 0, end: 0 } as const
-    remember({ ...tool, result: draft.run(tool) })
-    seen.add(JSON.stringify([draft.version, tool]))
-    o.activity('Read ' + path)
-  }
-  function fullyRead(path: string) {
-    return results.some((r) => {
-      if (r.tool !== 'read_file' || r.path !== path || r.end !== 0 || r.error || r.truncated)
-        return false
-      const result = r.result as { start: number; truncated: boolean }
-      return result.start === 1 && !result.truncated
-    })
-  }
-  // Without project files in context, read the files the request names before the first call.
-  let preload = projectFiles.length ? 0 : 8000
-  for (const path of projectFiles.length ? [] : focus) {
-    if (remaining <= 1) break
-    const size = bytes(o.base.find((f) => f.path === path)!.text)
-    if (size > preload) continue
-    preload -= size
-    inspect(path)
-  }
-  // A component's default appearance can come from an unchecked stylesheet.
-  // Include matching selectors with the first read and keep CSS read-only
-  // unless it was already in scope.
-  if (!o.plan && focus.length && preload > 0) {
-    const classes = new Set<string>()
-    for (const f of o.base) {
-      if (!focus.includes(f.path) || !fullyRead(f.path)) continue
-      for (const match of f.text.matchAll(/\bclassName=["']([^"']+)["']/g))
-        for (const name of match[1].split(/\s+/)) if (name) classes.add(name)
-    }
-    for (const f of o.base) {
-      if (!classes.size || remaining <= 2) break
-      if (!f.path.endsWith('.css') || fullyRead(f.path) || bytes(f.text) > preload) continue
-      if (![...f.text.matchAll(/\.([\w-]+)/g)].some((m) => classes.has(m[1]))) continue
-      preload -= bytes(f.text)
-      inspect(f.path)
-      break
+  // The message that opens the conversation. It stays the same for the rest of the task, so each
+  // later step can reuse the provider's cached copy. The team conversation only grows at its end,
+  // so it comes first and stays cacheable between tasks too.
+  function opening() {
+    const changed = new Set(draft.changes.map((c) => (c.after ?? c.before)!.path))
+    const current = projectFiles.filter((f) => !changed.has(f.path))
+    // Half the space the project files leave goes to the draft, newest changes first, and the rest
+    // to the steps ahead. read_file returns any staged file that does not fit.
+    let room = Math.floor(
+      (o.contextTokens -
+        (o.outputTokens ?? 0) -
+        promptTokens -
+        estimateTokens(JSON.stringify(JSON.stringify(current)))) /
+        2,
+    )
+    const draftFiles = draft.changes
+      .toReversed()
+      .flatMap(({ after }) => {
+        if (!after || after.folder || lockfile.test(after.path)) return []
+        const size = estimateTokens(JSON.stringify(JSON.stringify(after.text)))
+        if (size > room) return []
+        room -= size
+        return [{ path: after.path, text: after.text }]
+      })
+      .reverse()
+    return {
+      earlier: o.context.earlier,
+      recent: o.context.recent,
+      projectFiles: inContext(current),
+      ...o.context,
+      paths: draft.paths,
+      readOnlyPaths: o.plan ? undefined : draft.readOnlyPaths,
+      focus: focus.length ? focus : undefined,
+      // A continued draft, or one whose earlier steps are no longer in the conversation.
+      draftFiles: inContext(draftFiles),
+      soFar: notes.length ? notes.slice(-12) : undefined,
     }
   }
-  const small =
-    !o.plan && draft.paths.length <= 10 && o.base.reduce((size, f) => size + bytes(f.text), 0) <= 8000
+  // Ask once for the edits after a step that ended the task without changing any file.
+  function askForEdits() {
+    askedForEdits = true
+    correction =
+      'That step ended the task, but no file has changed: staged is empty, and edits from earlier requests are already part of projectFiles. Return finish with the actual edits now. Use answer only if no edit is needed, and explain why.'
+    o.activity('No file changed. Asking for a concrete change once.')
+  }
+  // Whether the task's steps are too long to send again, on their own or for this model's window
+  // together with the opening message, the next one and the reply.
+  function conversationFull(next: object) {
+    // Measured as the request sends it, with each message escaped inside the body.
+    const size = (value: unknown) => estimateTokens(JSON.stringify(JSON.stringify(value)))
+    const total = turns.reduce(
+      (sum, t) => sum + estimateTokens(JSON.stringify(t.input)) + size(t.step),
+      size(next) + (o.outputTokens ?? 0) + promptTokens,
+    )
+    const steps = turns.reduce((sum, t, i) => sum + (i ? estimateTokens(t.input) : 0) + size(t.step), 0)
+    return steps > maxTurnTokens || total > o.contextTokens
+  }
+  // Each later message answers the last step: what its tools returned and where the task stands.
+  function update(callsLeft: number, target: number, diagnostics?: Diagnostic[]) {
+    return {
+      results: results.length ? results : undefined,
+      omitted: omitted
+        ? omitted + ' results did not fit in this message. Request fewer files at once.'
+        : undefined,
+      correction,
+      nextStep: stalled
+        ? o.plan
+          ? 'You repeated earlier steps. Use what they returned to deliver the plan or ask a necessary question.'
+          : 'You repeated earlier steps. Use what they returned. Submit the actual edits with finish or request only new information.'
+        : idle >= 2
+          ? 'Every file you asked for is already in this conversation. ' +
+            (o.plan ? 'Deliver the plan now.' : 'Make the edits now.')
+          : undefined,
+      batchTargetTokens: overflows || largeBuild ? target : undefined,
+      outputCorrection: overflows
+        ? 'Your last response exceeded the output limit and was discarded. None of its tools ran. Send fewer files in this step and the rest in later steps.'
+        : undefined,
+      staged: draft.changes.map((c) => (c.after ?? c.before)!.path),
+      diagnostics: diagnostics?.length ? diagnostics : undefined,
+      callsLeft,
+      toolsLeft: remaining,
+    }
+  }
   const brief = o.context.resume?.goal ?? o.context.retry?.editGoal ?? o.context.request
   const largeBuild = !o.plan && appRequest(brief)
   // A continued build keeps its staged draft instead of planning file groups again.
@@ -616,43 +607,14 @@ export async function runAgent(o: Options): Promise<Result> {
   try {
     for (let n = 0; n < o.calls; n++) {
       o.guard()
-      // When a small edit expands beyond the initial file, collect the remaining
-      // source together instead of spending a model request on each dependency.
-      if (
-        small &&
-        !projectFiles.length &&
-        n === (retryEdit || largeBuild ? 0 : 1) &&
-        (largeBuild || focus.length) &&
-        !recoveredRead &&
-        draft.version === 0 &&
-        (largeBuild || results.some((r) => r.tool === 'read_file' && !r.error))
-      ) {
-        const missing = draft.paths.filter((path) => !fullyRead(path))
-        if (missing.length <= remaining / 2) for (const path of missing) inspect(path)
-      }
       const callsLeft = o.calls - n
-      const completeContext = small && draft.paths.every(fullyRead)
-      const finishInspection = repeatedReads >= 2
-      const finishPlan = o.plan && (stalled || callsLeft === 1)
-      // On repeated failures give the edit a concrete, visible checklist first.
-      // This consumes a normal step, leaving room for the edit and a repair.
-      const prepare = retryEdit && !largeBuild && completeContext && n === 0 && callsLeft >= 3
-      // Source coverage ends exploration, not implementation. Intermediate
-      // batches still need continue, including after an output-limit retry.
-      const writeOnly =
-        finishPlan ||
-        (!o.plan &&
-          (callsLeft === 1 ||
-            finishInspection ||
-            (!repeatedCommand &&
-              (completeContext ||
-                emptyFinish ||
-                idle >= 2 ||
-                ((callsLeft === 2 || stalled) &&
-                  (draft.changes.length > 0 ||
-                    results.some((r) => r.tool === 'read_file' && !r.error && !r.truncated)))))))
-      const batch = !o.plan && writeOnly && !prepare && callsLeft > 2
-      const target = Math.max(1, Math.floor((o.outputTokens ?? 6000) * (outputRetry ? 0.28 : 0.5)))
+      // Plan mode must answer once it starts repeating itself. An edit keeps its tools until the
+      // last step, which has to end the task.
+      const final = callsLeft === 1 || (o.plan && stalled)
+      const target = Math.max(
+        1,
+        Math.floor((o.outputTokens ?? 6000) * ([0.5, 0.28, 0.14][overflows] ?? 0.14)),
+      )
       const diagnostics =
         checked === draft.version
           ? errors.map((error) => {
@@ -685,27 +647,11 @@ export async function runAgent(o: Options): Promise<Result> {
                 ' · ' +
                 stage.paths.join(', '),
         )
-      const changes = draft.changes
-      let draftFiles = changes.flatMap(({ after }) =>
-        after && !after.folder && !lockfile.test(after.path)
-          ? [{ path: after.path, text: after.text }]
-          : [],
-      )
-      if (o.compactContext) {
-        let budget = Math.floor((o.contextTokens ?? 0) * 0.3)
-        draftFiles.sort(
-          (a, b) =>
-            Number(focus.includes(b.path)) - Number(focus.includes(a.path)) ||
-            a.text.length - b.text.length,
-        )
-        const selected: typeof draftFiles = []
-        for (const file of draftFiles) {
-          const size = estimateTokens(JSON.stringify(file))
-          if (size > budget) continue
-          budget -= size
-          selected.push(file)
-        }
-        draftFiles = selected
+      // Stages change files outside the conversation, so the next step opens a new one.
+      if (stage) turns = []
+      else if (turns.length && conversationFull(update(callsLeft, target, diagnostics))) {
+        turns = []
+        o.activity('Condensing the earlier steps of this task')
       }
       const input = JSON.stringify(
         stage?.type === 'repair'
@@ -716,8 +662,7 @@ export async function runAgent(o: Options): Promise<Result> {
                 projectGuidance: o.context.projectGuidance,
                 ...(stage.type === 'outline'
                   ? {
-                      results: results.length ? results : undefined,
-                      projectFiles: results.length ? undefined : inContext(projectFiles),
+                      projectFiles: inContext(projectFiles),
                       modules: build!.modules,
                     }
                   : build!.context(draft.sources)),
@@ -725,86 +670,17 @@ export async function runAgent(o: Options): Promise<Result> {
                 correction: groupError,
                 callsLeft,
               }
-            : {
-                // The conversation only grows at its end, so it leads the request and stays a
-                // cacheable prefix between steps and tasks.
-                earlier: o.context.earlier,
-                recent: o.context.recent,
-                projectFiles: inContext(projectFiles),
-                ...o.context,
-                paths: draft.paths,
-                readOnlyPaths: o.plan ? undefined : draft.readOnlyPaths,
-                focus: focus.length ? focus : undefined,
-                ...(recoveredRead && !writeOnly
-                  ? {
-                      guidance:
-                        'Use file results directly. Request further reads via continue. Ask only for unresolved user decisions.',
-                    }
-                  : {}),
-                correction:
-                  n === reviewTurn
-                    ? 'A review of your draft against the request found these items not done: ' +
-                      gaps.map((g) => g.item + (g.note ? ' (' + g.note + ')' : '')).join('; ') +
-                      '. Implement them now. If one cannot be done here, say why in message and finish.'
-                    : n === unfinishedTurn
-                      ? 'Your last finish said work remains: "' +
-                        finishNote.slice(0, 300) +
-                        '". Its edits are staged. Do the remaining parts of the request now. Use finish only when every requested part is done, and name in message any part you will not do and why.'
-                      : emptyFinish && !draft.changes.length
-                        ? 'Your finish had no edits. The project has not changed. Return finish with actual mutations now. Use answer only if no edit is needed and explain why.'
-                        : n === packagesOnlyTurn
-                          ? 'Your finish only changed package.json or the lockfile. If the request also needs code that uses these packages, return finish with those edits now. If no code is needed, finish again without tools and explain why in message.'
-                          : n === retryTurn
-                            ? o.plan
-                              ? 'The last continue step contained no tools. Request a read or search if needed, or return the completed plan, answer or question now.'
-                              : 'The last continue step contained no tools. Use the current results and draft. Send the next tool batch now, using finish for final edits. Do not repeat the plan or announce future work.'
-                            : undefined,
-                ...(stalled || finishInspection
-                  ? {
-                      nextStep: finishInspection
-                        ? n === unchangedPackagesTurn
-                          ? 'The requested dependencies are already up to date. Use the existing dependencies and stage the source file edits now. If you cannot make an edit, explain the specific blocker.'
-                          : 'Use the source already in context. Stage a concrete edit for the request now. If you cannot make the edit, explain the specific blocker.'
-                        : repeatedCommand
-                          ? 'Use the command result already in results. Make a concrete fix, try a different diagnostic that answers a specific question, or return answer with what you confirmed and what is still unresolved.'
-                          : o.plan
-                            ? 'You repeated prior observations. Use them to deliver the plan or ask a necessary question.'
-                            : 'You repeated prior observations. Use the results now. Submit the actual edits with finish or request only new information.',
-                    }
-                  : {}),
-                plan,
-                ...(progressNote && progressNote !== plan ? { lastProgress: progressNote } : {}),
-                ...(batch || outputRetry || largeBuild ? { batchTargetTokens: target } : {}),
-                ...(outputRetry
-                  ? {
-                      outputCorrection:
-                        'A previous response exceeded the output limit. Its tools did not run. Use smaller batches of complete files and concise code. Only staged files have been accepted.',
-                    }
-                  : {}),
-                staged: changes.map((c) => (c.after ?? c.before)!.path),
-                draftFiles: inContext(draftFiles),
-                ...(completeContext
-                  ? { sourceStatus: 'All current files are in results. No further inspection needed.' }
-                  : o.compactContext && !writeOnly && changes.length
-                    ? {
-                        sourceStatus:
-                          'Use read_file for the current text of staged files missing from draftFiles.',
-                      }
-                    : {}),
-                results,
-                diagnostics,
-                callsLeft,
-                toolsLeft: remaining,
-              },
+            : { ...(turns.length ? {} : opening()), ...update(callsLeft, target, diagnostics) },
       )
       let response: unknown
       try {
-        response = await o.call(input, writeOnly, prepare, batch, stage)
+        response = await o.call(input, { final, stage, turns })
+        overflows = 0
       } catch (error) {
-        if (error instanceof OutputLimit && !o.plan && !prepare) {
+        if (error instanceof OutputLimit && !o.plan) {
           o.guard()
-          if (!outputRetry && callsLeft > 1 && remaining > 0) {
-            outputRetry = true
+          if (overflows < 2 && callsLeft > 1 && remaining > 0) {
+            overflows++
             groupError = 'The output was cut off. Write significantly shorter code for this group.'
             o.activity('Model output limit reached. Retrying with a smaller batch.')
             continue
@@ -861,14 +737,23 @@ export async function runAgent(o: Options): Promise<Result> {
           continue
         }
       }
-      const parsed = (prepare ? stepSchema(true, true, true) : schema).safeParse(response)
-      if (finishPlan && (!parsed.success || parsed.data.kind === 'continue' || parsed.data.tools.length))
+      const parsed = schema.safeParse(response)
+      if (
+        o.plan &&
+        final &&
+        stalled &&
+        (!parsed.success || parsed.data.kind === 'continue' || parsed.data.tools.length)
+      )
         return {
           kind: 'blocked',
           stopReason: 'The model did not return a final planning step.',
           reply: 'Rally stopped after inspecting the project. The plan is still pending.',
         }
       ensure(parsed.success, 'Invalid model action for this mode. No changes applied.')
+      if (!stage) turns = [...turns, { input, step: response as object }]
+      results = []
+      omitted = 0
+      correction = undefined
       const { suggestion: note } = parsed.data
       let { kind, tools, message } = parsed.data
       record(
@@ -884,15 +769,11 @@ export async function runAgent(o: Options): Promise<Result> {
           ),
         }),
       )
-      if (prepare && kind === 'plan') {
-        ensure(!tools.length && message.trim() && !brokenReply(message), 'Invalid retry plan.')
-        plan = message.trim().slice(0, 1200)
-        o.activity('Plan · ' + plan)
-        continue
-      }
       if (kind === 'ask' && !tools.length && requestsFileRead(message, draft.paths)) {
         if (!recoveredRead && draft.paths.length && n + 1 < o.calls && remaining > 0) {
           recoveredRead = true
+          correction =
+            'You can read project files yourself. The files you asked for are in results or projectFiles. Ask the user only for decisions.'
           tools = readsForQuestion(message, draft.paths).slice(0, remaining)
           kind = 'continue'
           message = ''
@@ -912,9 +793,18 @@ export async function runAgent(o: Options): Promise<Result> {
       if (note.trim() && note.length <= 400 && !brokenReply(note)) suggestion = note.trim()
       if (kind === 'finish' && message.trim() && !brokenReply(message))
         finishNote = message.trim().slice(0, 600)
+      // An answer with edits already staged ends the task like a finish, so they are checked.
+      if (kind === 'answer' && draft.changes.length && !tools.length) {
+        kind = 'finish'
+        if (message.trim() && !brokenReply(message)) finishNote = message.trim().slice(0, 600)
+      }
+      // An answer after edits that changed nothing may describe work that does not exist.
+      if (kind === 'answer' && attempted && !askedForEdits && callsLeft > 1 && remaining) {
+        askForEdits()
+        continue
+      }
       if (kind === 'answer' || kind === 'ask' || kind === 'plan') {
         ensure(!tools.length && message.trim() && !brokenReply(message), 'Invalid assistant answer.')
-        ensure(kind === 'ask' || !draft.changes.length, 'Incomplete draft. No changes applied.')
         if (draft.changes.length) {
           await compile()
           if (!errors.length) {
@@ -923,76 +813,60 @@ export async function runAgent(o: Options): Promise<Result> {
           }
           o.activity('Uncompilable draft discarded pending clarification')
         }
-        return { kind, reply: message, suggestion }
+        return {
+          kind,
+          reply: (kind === 'answer' && attempted ? '**No files changed.** ' : '') + message,
+          suggestion,
+        }
       }
       if (kind === 'continue' && message.trim() && !brokenReply(message)) {
         progressNote = message.trim().slice(0, 600)
         o.activity((plan ? 'Progress · ' : 'Plan · ') + progressNote)
         if (!plan) plan = progressNote
+        notes.push(progressNote)
       }
       // Some models announce the plan in a separate turn. Keep the current
       // draft and observations, and allow one correction within the normal limits.
       if (kind === 'continue' && !tools.length) {
-        if (finishInspection) return await stopAfterRepeatedReads()
         if (callsLeft === 1) return await proposal('Agent call limit reached.')
         // A second empty step: check the draft instead of stopping blind, so it is offered as a
         // partial draft when it passes, or stopped with its real errors when it fails.
-        if (retryTurn !== undefined) {
+        if (retried) {
           if (draft.changes.length) return await proposal('The model stopped sending actions.')
           ensure(false, 'The model returned another empty step after a retry.')
         }
         ensure(remaining > 0, 'Tool limit reached.')
-        retryTurn = n + 1
+        retried = true
+        correction = o.plan
+          ? 'The last continue step contained no tools. Request a read or search if needed, or return the completed plan, answer or question now.'
+          : 'The last continue step contained no tools, so nothing happened. Send the next tool batch now, using finish for final edits. Do not repeat the plan or announce future work.'
         o.activity('The model returned no actions. Retrying once.')
         continue
       }
       // A step that edits or runs something resets the empty-step allowance; reads do not, so a
       // model cannot alternate empty steps and reads forever.
-      if (
-        tools.some(
-          (t) => !['read_file', 'list_files', 'search_files', 'get_diff', 'read_logs'].includes(t.tool),
-        )
-      )
-        retryTurn = undefined
+      if (tools.some((t) => !readTools.has(t.tool))) retried = false
       // A bad lookup does not invalidate other observations. Any batch that
       // can change the draft still rolls back in full if an operation fails.
-      const inspection = tools.every((t) =>
-        ['read_file', 'list_files', 'search_files', 'get_diff', 'read_logs'].includes(t.tool),
-      )
+      const inspection = tools.every((t) => readTools.has(t.tool))
       if (tools.length > remaining) return await proposal('Tool limit reached.')
       const checkpoint = draft.fork()
-      const observations = results.slice()
       const progress = new Set<string>()
       let failed = false
       let failureKey: string | undefined
       // Whether this step did more than re-read files, searches or diffs already in context.
       let fresh = false
-      let reusedCommand = false
-      let unchangedPackages = 0
       // Set when an edit in this batch was skipped; a finish then waits for the resent edit.
       let skippedEdit = false
       for (const t of tools) {
         o.guard()
         remaining--
         const current = t.tool === 'read_file' ? draft.sources.find((f) => f.path === t.path) : undefined
-        const draftInContext =
-          current && !stage && draftFiles.some((f) => f.path === current.path && f.text === current.text)
         const projectInContext =
           current && projectFiles.some((f) => f.path === current.path && f.text === current.text)
-        const priorCommand =
-          t.tool === 'run_command' &&
-          lastCommand?.draft === draft &&
-          lastCommand.version === draft.version &&
-          lastCommand.result.command === t.command
-            ? lastCommand.result
-            : undefined
-        if (
-          !draftInContext &&
-          !projectInContext &&
-          !priorCommand &&
-          !['search_files', 'list_files', 'get_diff'].includes(t.tool)
-        )
+        if (!projectInContext && !['search_files', 'list_files', 'get_diff'].includes(t.tool))
           fresh = true
+        if ('path' in t && !readTools.has(t.tool)) attempted = true
         const key = JSON.stringify([draft.version, t])
         progress.add(key)
         if (t.tool === 'compile') {
@@ -1002,17 +876,6 @@ export async function runAgent(o: Options): Promise<Result> {
           continue
         }
         if (t.tool === 'read_file') {
-          // Use the inline copy only when it still matches the current draft.
-          if (draftInContext) {
-            draft.know([t.path])
-            remember({
-              tool: t.tool,
-              path: t.path,
-              result: { unchanged: true, note: 'The current text is in draftFiles.' },
-            })
-            o.activity('Reused ' + t.path)
-            continue
-          }
           // A whole unchanged file already in projectFiles is not sent again. A line range is: some
           // models read ranges before editing and loop when they only get a note.
           if (projectInContext && t.start <= 1 && !t.end) {
@@ -1024,36 +887,16 @@ export async function runAgent(o: Options): Promise<Result> {
             o.activity('Reused ' + t.path)
             continue
           }
-          // Writes invalidate observations for their path below. Reuse only
-          // successful reads still in context, and refresh their eviction order.
-          const cached = results.findIndex(
-            (r) =>
-              r.tool === 'read_file' &&
-              r.path === t.path &&
-              r.start === t.start &&
-              r.end === t.end &&
-              !r.error &&
-              !r.truncated,
-          )
-          if (cached >= 0) {
-            results = [...results.slice(0, cached), ...results.slice(cached + 1), results[cached]]
-            o.activity('Reused ' + t.path)
-            continue
-          }
         }
         try {
-          const version = draft.version
           const existed = 'path' in t && draft.sources.some((f) => f.path === t.path && !f.folder)
-          let touched: string[] = 'path' in t ? [t.path] : []
           let result: unknown
           let skipped = false
           if (t.tool === 'add_package') {
             try {
               const dependency = draft.addPackage(t.name, await resolvePackage(t.name))
               result = dependency
-              touched = ['package.json']
               if (dependency.unchanged) {
-                unchangedPackages++
                 skipped = true
                 o.activity('Package already up to date · ' + t.name)
               }
@@ -1072,26 +915,13 @@ export async function runAgent(o: Options): Promise<Result> {
             }
             o.activity('Inspected draft changes')
           } else if (t.tool === 'run_command') {
-            if (priorCommand) {
-              result = priorCommand
-              reusedCommand = true
-              o.activity('Reused command result · ' + commandLabel(t.command))
-            } else {
-              const output = await command(t.command)
-              result = output
-              touched = output.changed
-            }
+            result = await command(t.command)
           } else if (t.tool === 'read_logs') {
             ensure(o.readLogs, 'This instant project has no running app. Use the errors field instead.')
             result = await o.readLogs()
           } else result = draft.run(t)
-          if (draft.version !== version && touched.length) {
-            results = results.filter(
-              (r) =>
-                !touched.includes(r.path!) &&
-                !['get_diff', 'compile', 'search_files', 'list_files'].includes(r.tool),
-            )
-          }
+          // Writing the text a file already has is not an edit. Say so to the team and the model.
+          const unchanged = 'path' in t && !!(result as { unchanged?: boolean })?.unchanged
           const label: Record<Tool['tool'], string> = {
             list_files: 'Listed project files',
             search_files: 'Searched project files',
@@ -1113,14 +943,17 @@ export async function runAgent(o: Options): Promise<Result> {
                 : 'Created'
               : label[t.tool]
           if (t.tool !== 'run_command' && !skipped)
-            o.activity(shown + ('path' in t ? ' ' + t.path : 'name' in t ? ' ' + t.name : ''))
+            o.activity(
+              unchanged
+                ? 'No change to ' + t.path + ' · identical text'
+                : shown + ('path' in t ? ' ' + t.path : 'name' in t ? ' ' + t.name : ''),
+            )
           remember({
             tool: t.tool,
             path: 'path' in t ? t.path : undefined,
             command: 'command' in t ? t.command : undefined,
             query: 'query' in t ? t.query : undefined,
             ...(t.tool === 'read_file' ? { start: t.start, end: t.end } : {}),
-            ...(priorCommand ? { note: 'Reused the previous result from this draft.' } : {}),
             result,
           })
         } catch (e) {
@@ -1144,14 +977,14 @@ export async function runAgent(o: Options): Promise<Result> {
               path: t.path,
               error: e.message,
               retry:
-                'Only this edit was skipped; the rest of the batch was kept. Resend just this edit, matching the current text in draftFiles or projectFiles exactly.',
+                'Only this edit was skipped; the rest of the batch was kept. Resend just this edit, matching the current text of the file exactly. read_file returns it.',
             })
             skippedEdit = true
             continue
           }
           failureKey = key
           draft = checkpoint
-          results = observations
+          results = []
           if (stage?.type !== 'repair') {
             checked = -1
             errors = []
@@ -1167,35 +1000,9 @@ export async function runAgent(o: Options): Promise<Result> {
           break
         }
       }
-      if (
-        kind === 'finish' &&
-        (skippedEdit || (reusedCommand && !fresh && !draft.changes.length && !message.trim()))
-      )
-        kind = 'continue'
-      if (draft.version !== checkpoint.version) repeatedReads = 0
-      else if (
-        finishInspection &&
-        !failed &&
-        !skippedEdit &&
-        (kind !== 'finish' || !draft.changes.length)
-      ) {
-        // Confirming an existing dependency can unblock the source edit without changing the draft.
-        if (
-          unchangedPackages > 0 &&
-          unchangedPackages === tools.length &&
-          unchangedPackagesTurn === undefined &&
-          callsLeft > 1 &&
-          remaining
-        ) {
-          unchangedPackagesTurn = n + 1
-          // The next prompt reports the dependency outcome. Keep the source it needs to edit.
-          results = observations
-          continue
-        }
-        return await stopAfterRepeatedReads()
-      }
-      if (tools.length && !fresh && !reusedCommand && !o.plan && ++idle === 2)
-        o.activity('Every file Rally asked for is already in its context. Asking for edits only.')
+      if (kind === 'finish' && skippedEdit) kind = 'continue'
+      if (fresh) idle = 0
+      else if (tools.length) idle++
       if (build && stage?.type === 'files') {
         if (!failed) {
           build.index++
@@ -1206,90 +1013,48 @@ export async function runAgent(o: Options): Promise<Result> {
         // A rolled-back batch contributes only its error, never discarded reads.
         const retained = failureKey ? [failureKey] : [...progress]
         const repeated = draft.version === checkpoint.version && retained.every((key) => seen.has(key))
-        if (
-          o.compactContext &&
-          !o.plan &&
-          repeated &&
-          inspection &&
-          tools.some((t) => t.tool === 'read_file')
-        ) {
-          repeatedReads++
-          if (stalled || callsLeft === 1 || !remaining) return await stopAfterRepeatedReads()
-        }
-        const commandLoop = tools.some((t) => t.tool === 'run_command') && (repeated || reusedCommand)
         const first = tools[0]
         const detail = 'path' in first ? first.tool + ' ' + first.path.slice(0, 180) : first.tool
-        if (
-          commandLoop &&
-          !draft.changes.length &&
-          ran.length &&
-          ((stalled && repeated) || callsLeft === 1 || !remaining)
-        )
-          return {
-            kind: 'blocked',
-            stopReason: 'Repeated terminal diagnostics on the same draft.',
-            reply:
-              'Rally stopped after repeating a terminal diagnostic. The issue is still unresolved.\n\n' +
-              'Recent results from the private workspace\n\n' +
-              ran
-                .slice(-4)
-                .map((entry) => '- ' + entry)
-                .join('\n'),
-          }
         if (stalled && repeated)
           return await proposal(
             'The agent repeated prior steps without progress. Last batch began with ' + detail + '.',
           )
         if (repeated)
           o.activity('Repeated request · ' + detail + ' · Asking the model to use existing results')
-        stalled = repeated || (commandLoop && !fresh)
-        repeatedCommand = stalled && commandLoop
+        stalled = repeated
         for (const key of retained) seen.add(key)
         if (remaining === 0) return await proposal('Tool limit reached.')
         continue
       }
-      // A finish without edits that only announces the work is not an answer. Ask once for edits.
-      if (
-        !draft.changes.length &&
-        !tools.length &&
-        !emptyFinish &&
-        callsLeft > 1 &&
-        remaining &&
-        announcesWork(message)
-      ) {
-        emptyFinish = true
-        o.activity('No edits received. Requesting a concrete change once.')
-        continue
-      }
-      // Commands or inspection can show that nothing needs to change. Report what was checked
-      // instead of failing the task.
-      if (!draft.changes.length && (message.trim() || (ran.length && emptyFinish)))
-        return {
-          kind: 'answer',
-          reply:
-            (message.trim() || 'No file changes were needed.') +
-            (ran.length ? '\n\nCommands run in a private copy: ' + ran.join(', ') + '.' : ''),
+      // A finish that changed nothing is not done, whatever its message says. Ask once for the edits,
+      // then report plainly that no file changed.
+      if (!draft.changes.length) {
+        if (!askedForEdits && callsLeft > 1 && remaining) {
+          askForEdits()
+          continue
         }
-      if (
-        !draft.changes.length &&
-        !tools.length &&
-        !emptyFinish &&
-        !results.at(-1)?.error &&
-        callsLeft > 1 &&
-        remaining &&
-        results.some((r) => r.tool === 'read_file' && !r.error)
-      ) {
-        emptyFinish = true
-        o.activity('No edits received. Requesting a concrete change once.')
-        continue
+        const commandsRun = ran.length
+          ? '\n\nCommands run in a private copy: ' + ran.join(', ') + '.'
+          : ''
+        // Running commands can be the whole request, such as checking for updates.
+        if (ran.length && !attempted)
+          return { kind: 'answer', reply: '**No files changed.** ' + message.trim() + commandsRun }
+        return {
+          kind: 'blocked',
+          stopReason: 'Rally finished without changing any file.',
+          reply:
+            '**No files changed.** Rally ended this task without making an edit, so your request is still open. Try again, or name the file or behavior to change.' +
+            commandsRun,
+        }
       }
-      ensure(draft.changes.length, 'The agent proposed no changes.')
       // Installing a package is rarely the whole task. Ask once for the code that uses it.
       const packagesOnly = draft.changes.every((c) =>
         /^package(-lock)?\.json$/.test((c.after ?? c.before)!.path),
       )
-      if (packagesOnly && packagesOnlyTurn === undefined && callsLeft > 1 && remaining) {
-        packagesOnlyTurn = n + 1
+      if (packagesOnly && !askedForCode && callsLeft > 1 && remaining) {
+        askedForCode = true
+        correction =
+          'Your finish only changed package.json or the lockfile. If the request also needs code that uses these packages, return finish with those edits now. If no code is needed, finish again without tools and explain why in message.'
         o.activity('Only package.json changed. Asking once for the code that uses the packages.')
         continue
       }
@@ -1297,7 +1062,10 @@ export async function runAgent(o: Options): Promise<Result> {
       // for the rest before checking the draft.
       if (unfinished < 3 && callsLeft > 1 && remaining && promisesMore(finishNote)) {
         unfinished++
-        unfinishedTurn = n + 1
+        correction =
+          'Your last finish said work remains: "' +
+          finishNote.slice(0, 300) +
+          '". Its edits are staged. Do the remaining parts of the request now. Use finish only when every requested part is done, and name in message any part you will not do and why.'
         o.activity('The model said work remains. Asking it to finish the request.')
         continue
       }
@@ -1310,9 +1078,12 @@ export async function runAgent(o: Options): Promise<Result> {
         if (items) {
           verdict = items
           reviewed = draft.version
-          gaps = items.filter((i) => i.status === 'missing' || i.status === 'partly')
+          const gaps = items.filter((i) => i.status === 'missing' || i.status === 'partly')
           if (gaps.length && reviews < 2 && callsLeft > 2 && remaining) {
-            reviewTurn = n + 1
+            correction =
+              'A review of your draft against the request found these items not done: ' +
+              gaps.map((g) => g.item + (g.note ? ' (' + g.note + ')' : '')).join('; ') +
+              '. Implement them now. If one cannot be done here, say why in message and finish.'
             o.activity(
               'Review against the request · ' +
                 gaps.length +

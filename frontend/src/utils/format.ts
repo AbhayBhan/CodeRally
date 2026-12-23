@@ -16,7 +16,6 @@ export function compact(n: number) {
 
 // Display names for the known model deployments.
 export function modelLabel(model: string) {
-  if (model.toLowerCase() === 'deepseek-v4-flash') return 'DeepSeek V4 Flash'
   if (model.toLowerCase() === 'gpt-5.4-mini') return 'GPT-5.4 mini'
   if (model.toLowerCase() === 'gpt-oss-120b') return 'GPT-OSS 120B'
   return model

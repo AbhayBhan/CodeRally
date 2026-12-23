@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { agentRequest, readAzureStream } from '../agent/azure.ts'
+import { agentRequest, keepOutput, readAzureStream } from '../agent/azure.ts'
 import {
   ensure,
   isWorkspaceProject,
@@ -30,7 +30,7 @@ import {
   isTestFile,
   ranNoTests,
 } from '../agent/test-output.ts'
-import { contextWindow, env, models, modelTpm } from '../config.ts'
+import { contextWindow, env, models } from '../config.ts'
 import { transaction } from '../repository/database.ts'
 import { accounts, history, posts, usage } from '../repository/collections.ts'
 import type { Room } from './room.ts'
@@ -38,14 +38,7 @@ import type { Room } from './room.ts'
 type Request = Extract<Action, { type: 'send' }>
 // Waiting out throttling is cheaper than losing a task's draft. The task deadline still applies.
 const maxRateLimitRetries = 8
-const queues = new Map(
-  models.map((model) => {
-    const tpm = modelTpm(model)
-    // Azure's estimate can differ from ours. Leave room for that variance and outside traffic.
-    const budget = tpm === undefined ? undefined : Math.max(1, Math.floor(tpm * 0.9))
-    return [model, new ModelQueue(env.AI_REQUEST_GAP_MS, budget)]
-  }),
-)
+const queues = new Map(models.map((model) => [model, new ModelQueue(env.AI_REQUEST_GAP_MS)]))
 // Tokens per minute each deployment allows, from Azure's response headers.
 const tokenLimits = new Map<string, number>()
 const perMinute = (model: string) => {
@@ -358,24 +351,10 @@ async function execute(
   // Each request may use the model's context window, optionally capped to bound spend.
   const window = contextWindow(model)
   const queue = queues.get(model)!
-  const contextLimit = Math.min(
-    Math.floor(Math.min(window, env.AI_CONTEXT_TOKENS ?? window) * 0.95),
-    queue.tokenBudget ?? Infinity,
-  )
-  const maxOutput = queue.tokenBudget
-    ? Math.min(env.AI_OUTPUT_TOKENS, Math.max(1, Math.floor(contextLimit / 3)))
-    : env.AI_OUTPUT_TOKENS
-  const workTime = env.AI_TASK_SECONDS * 1000
-  let deadline = start + workTime
+  const contextLimit = Math.floor(Math.min(window, env.AI_CONTEXT_TOKENS ?? window) * 0.95)
+  const deadline = start + env.AI_TASK_SECONDS * 1000
   let rateLimitRetries = 0
-  const timeout = new AbortController()
-  const signal = AbortSignal.any([abort.signal, timeout.signal])
-  const startTimer = () =>
-    setTimeout(
-      () => timeout.abort(new DOMException('Task timed out', 'TimeoutError')),
-      deadline - Date.now(),
-    ).unref()
-  let timer: ReturnType<typeof startTimer> | undefined = startTimer()
+  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(env.AI_TASK_SECONDS * 1000)])
   function guard() {
     signal.throwIfAborted()
     ensure(!r.deleted, 'Project closed.')
@@ -391,36 +370,6 @@ async function execute(
     guard()
     post.activity.push(text)
     r.broadcast({ type: 'post', post })
-  }
-  async function withModelSlot<T>(tokens: number, request: (markSent: () => void) => Promise<T>) {
-    if (!queue.tokenBudget) return queue.run({ signal, deadline, activity }, request)
-    // Keep the execution timer for model calls and project checks. Bound each wait separately.
-    guard()
-    const queuedAt = Date.now()
-    const waitLimit = AbortSignal.timeout(workTime)
-    const waitSignal = AbortSignal.any([signal, waitLimit])
-    clearTimeout(timer)
-    timer = undefined
-    function resumeTimer() {
-      if (timer) return
-      deadline += Date.now() - queuedAt
-      timer = startTimer()
-    }
-    try {
-      return await queue.run(
-        { signal: waitSignal, deadline: queuedAt + workTime, activity, tokens },
-        (markSent) => {
-          resumeTimer()
-          return request(markSent)
-        },
-      )
-    } catch (error) {
-      if (!timer && waitLimit.aborted && !signal.aborted)
-        throw new BudgetLimit('Stopped waiting for the model. Its queue is still busy.')
-      throw error
-    } finally {
-      resumeTimer()
-    }
   }
   const workspace = isWorkspaceProject(r.data.items)
   const files = (sources: Source[]) =>
@@ -542,15 +491,14 @@ async function execute(
       // The stored errors apply only when the draft came back unchanged by others.
       resumeErrors: continued && !request.resume?.reset ? continued.errors : undefined,
       timedOut: () => signal.aborted && !abort.signal.aborted,
-      contextTokens: queue.tokenBudget ? contextLimit - maxOutput : contextLimit,
-      compactContext: !!queue.tokenBudget,
+      contextTokens: contextLimit,
       plan,
       chat: post.mode === 'chat',
       base,
       scope: post.scope!,
       context,
       calls: env.AI_TASK_CALLS,
-      outputTokens: maxOutput,
+      outputTokens: env.AI_OUTPUT_TOKENS,
       tools: env.AI_TASK_TOOLS,
       repairs: env.AI_REPAIRS,
       guard,
@@ -564,42 +512,43 @@ async function execute(
         workspace && runtimes
           ? (sources, command) => workspaceFor(r).exec(sources, command, 180, signal)
           : undefined,
-      async call(input, writeOnly, prepare, batch, stage) {
-        const output = stage?.type === 'repair' ? Math.min(maxOutput, 1200) : maxOutput
+      async call(input, { final, stage, turns }) {
+        // A repair only returns small literal edits, after some reasoning.
+        const output =
+          stage?.type === 'repair' ? Math.min(env.AI_OUTPUT_TOKENS, 8000) : env.AI_OUTPUT_TOKENS
+        const retryEdit = !!context.retry?.editGoal
         const system = stage
           ? stageInstructions(stage, workspace)
-          : instructions(plan || prepare, writeOnly, !!context.retry?.editGoal, batch, workspace)
+          : instructions(plan, final, retryEdit, workspace)
         const taskRemaining = env.AI_TASK_TOKENS - (post.tokens ?? 0)
         const fit = (available: number) =>
           fitRequest(
             input,
-            (value) =>
-              agentRequest(
-                env.AZURE_OPENAI_ENDPOINT,
-                model,
-                system,
-                value,
-                output,
-                plan || prepare,
-                writeOnly,
-                !!context.retry?.editGoal,
-                batch,
+            (value, past) =>
+              agentRequest(env.AZURE_OPENAI_ENDPOINT, model, system, value, output, {
+                plan,
+                final,
+                retryEdit,
                 stage,
-              ),
+                turns: past,
+                effort: env.AI_REASONING_EFFORT,
+              }),
             available,
             output,
             contextLimit,
+            turns,
           )
         let fitted = fit(taskRemaining)
         let inputTokens: number | undefined, cachedTokens: number | undefined
         let settle: Awaited<ReturnType<typeof reserve>> | undefined
+        let returned: unknown[] | undefined
         let submitted = false,
           actual: number | undefined
         try {
           // Retry only explicit throttling responses. Keep the same reservation
           // and agent step because the rejected request produced no generation.
           for (;;) {
-            const raw = await withModelSlot(fitted.cost, async (markSent) => {
+            const raw = await queue.run({ signal, deadline, activity }, async () => {
               guard()
               const retrying = !!settle
               if (!settle) {
@@ -621,7 +570,6 @@ async function execute(
               if (retrying) post.retries = (post.retries ?? 0) + 1
               // An interrupted request may have already reached the provider.
               submitted = true
-              markSent()
               const { request: req, body } = fitted
               const response = await fetch(req.url, {
                 method: 'POST',
@@ -637,8 +585,7 @@ async function execute(
                 const wait = Math.max(env.AI_REQUEST_GAP_MS, retryDelay(response.headers))
                 queue.cooldown(wait)
                 await response.body?.cancel().catch(() => {})
-                const timeLeft = queue.tokenBudget ? workTime : deadline - Date.now()
-                if (rateLimitRetries >= maxRateLimitRetries || wait >= timeLeft)
+                if (rateLimitRetries >= maxRateLimitRetries || wait >= deadline - Date.now())
                   throw new BudgetLimit(
                     'Model quota reached' +
                       (perMinute(model)
@@ -666,7 +613,6 @@ async function execute(
                 {
                   text(delta) {
                     guard()
-                    if (prepare) return
                     post.reply += delta
                     r.broadcast({ type: 'delta', id: post.id, delta })
                   },
@@ -676,6 +622,9 @@ async function execute(
                     inputTokens = u.input
                     cachedTokens = u.cached
                   },
+                  output(items) {
+                    returned = items
+                  },
                 },
                 true,
                 req.structured,
@@ -683,10 +632,13 @@ async function execute(
               ensure(result, 'Missing agent response.')
               return result
             })
-            if (raw !== undefined) return JSON.parse(raw)
+            if (raw === undefined) continue
+            const step = JSON.parse(raw)
+            if (returned && step && typeof step === 'object') keepOutput(step, returned)
+            return step
           }
         } finally {
-          const { cost, prompt, input: fittedInput } = fitted
+          const { cost, prompt, input: fittedInput, turns: fittedTurns } = fitted
           post.tokens = (post.tokens ?? 0) + (actual ?? (submitted ? cost : 0))
           // Record the largest request: how much of the context window this task used.
           const used = inputTokens ?? (submitted ? prompt : 0)
@@ -695,7 +647,7 @@ async function execute(
               used,
               window,
               cached: cachedTokens,
-              parts: contextParts(system, fittedInput, used),
+              parts: contextParts(system, fittedInput, used, fittedTurns),
             }
           if (actual !== undefined || !submitted) await settle?.(actual ?? 0)
         }
@@ -780,7 +732,6 @@ async function execute(
         }),
       )
   } finally {
-    clearTimeout(timer)
     console.info(
       JSON.stringify({
         event: 'ai',

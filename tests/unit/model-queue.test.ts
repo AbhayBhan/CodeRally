@@ -72,26 +72,3 @@ test('a longer provider cooldown survives failure and cancellation and blocks re
     /cooldown exceeds/,
   )
 })
-
-test('small requests can share a minute and capacity returns as each request expires', async (t) => {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
-  const queue = new ModelQueue(0, 18_000)
-  const times: number[] = []
-  const submit = (tokens: number) =>
-    queue.run({ ...task(), tokens }, async (markSent) => {
-      markSent()
-      times.push(Date.now())
-    })
-
-  await assert.rejects(submit(18_001), BudgetLimit)
-  await submit(7_000)
-  t.mock.timers.tick(15_000)
-  await submit(3_000)
-  await submit(8_000)
-  const waiting = submit(7_000)
-  t.mock.timers.tick(44_999)
-  assert.deepEqual(times, [0, 15_000, 15_000])
-  t.mock.timers.tick(1)
-  await waiting
-  assert.deepEqual(times, [0, 15_000, 15_000, 60_000])
-})

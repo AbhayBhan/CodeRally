@@ -47,13 +47,6 @@ export function promisesMore(note: string) {
   )
 }
 
-// A message that promises work instead of reporting a result, such as "I'm ready to build it".
-export function announcesWork(message: string) {
-  return /\b(?:I(?:['’]m| am) (?:ready|going|about) to|I(?:['’]ll| will) (?:now |next )?(?:build|add|create|implement|start|update|write|make)|Next,? I(?:['’]ll| will)|Let me (?:build|add|create|implement|start|write))\b/i.test(
-    message,
-  )
-}
-
 // The first line of a check failure that names the problem, not the command that ran.
 export function firstError(d: Diagnostic) {
   const lines = d.message

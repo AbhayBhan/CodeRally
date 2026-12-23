@@ -47,6 +47,7 @@ const options = {
   calls: 8,
   tools: 40,
   repairs: 2,
+  contextTokens: 120_000,
   context: { request: post.prompt },
   guard() {},
   activity(_text: string) {},
@@ -78,8 +79,7 @@ test('private multi-file extraction, diagnostic repair, one diff and reversible 
     ...options,
     activity: (t) => events.push(t),
     call: async (input) => {
-      if (script.length === 3) assert.doesNotMatch(input, /Hello, Rally/)
-      if (script.length === 2) assert.match(input, /Hello, Rally/)
+      if (script.length === 3) assert.match(input, /Hello, Rally/)
       if (script.length === 1) assert.match(input, /Cannot import/)
       return script.shift()
     },
@@ -152,7 +152,7 @@ test('project reads are independent of edit selection and stay inside the draft'
     base: [...base, dependency],
     call: async (input) => {
       const state = JSON.parse(input)
-      assert.deepEqual(state.readOnlyPaths, [dependency.path])
+      if (script.length === 3) assert.deepEqual(state.readOnlyPaths, [dependency.path])
       if (script.length === 1) assert.equal(state.diagnostics[0].path, dependency.path)
       return script.shift()
     },
@@ -177,16 +177,22 @@ test('a request to show project files becomes real reads in Plan and Edit even w
       check: async () => assert.fail(),
       call: async (input) => {
         const data = JSON.parse(input)
-        assert.ok(data.paths.includes(app.path))
-        if (++turns === 1) return step('ask', [], question + '\n\n' + handoff)
-        assert.match(input, /Hello, Rally/)
-        assert.match(input, /min-height/)
-        assert.doesNotMatch(input, /show me your current/)
+        if (++turns === 1) {
+          assert.ok(data.paths.includes(app.path))
+          assert.match(input, /Hello, Rally/)
+          assert.match(input, /min-height/)
+          return step('ask', [], question + '\n\n' + handoff)
+        }
+        assert.match(data.correction, /read project files yourself/)
+        assert.deepEqual(data.results.map((r: { path: string }) => r.path).sort(), [
+          'src/App.tsx',
+          'src/style.css',
+        ])
         return step('ask', [], plan ? question + '\n\n' + handoff : question)
       },
     })
     assert.equal(turns, 2)
-    assert.deepEqual(events.sort(), ['Read src/App.tsx', 'Read src/style.css'])
+    assert.deepEqual(events.sort(), ['Reused src/App.tsx', 'Reused src/style.css'])
     assert.equal(result.reply, question)
     assert.equal(result.kind, 'ask')
     assert.equal(result.changes, undefined)
@@ -366,26 +372,26 @@ test('a rejected tool discards the entire batch before an empty finish can publi
     step('continue', [read]),
     step('finish', [edit, { tool: 'create_file', path: '../invalid', text: 'x' }]),
     step('finish'),
+    step('finish'),
   ]
-  await assert.rejects(
-    runAgent({
-      ...options,
-      call: async (input) => {
-        if (script.length === 1) {
-          const next = JSON.parse(input)
-          assert.deepEqual(next.staged, [])
-          assert.match(input, /whole batch was discarded/)
-          assert.doesNotMatch(input, /Updated title/)
-        }
-        return script.shift()
-      },
-      check: async () => assert.fail('no private build expected'),
-    }),
-    /no changes/,
-  )
+  const result = await runAgent({
+    ...options,
+    call: async (input) => {
+      if (script.length === 2) {
+        const next = JSON.parse(input)
+        assert.deepEqual(next.staged, [])
+        assert.match(input, /whole batch was discarded/)
+        assert.doesNotMatch(input, /Updated title/)
+      }
+      return script.shift()
+    },
+    check: async () => assert.fail('no private build expected'),
+  })
+  assert.equal(result.kind, 'blocked')
+  assert.equal(result.changes, undefined)
 })
 
-test('DeepSeek can announce a plan after reading the starter and then submit a compiled edit', async () => {
+test('a model can announce a plan after reading the starter and then submit a compiled edit', async () => {
   const files = base.filter((f) => !f.folder)
   const events: string[] = []
   const script = [
@@ -401,12 +407,14 @@ test('DeepSeek can announce a plan after reading the starter and then submit a c
     calls: 3,
     tools: files.length + 1,
     activity: (s) => events.push(s),
-    call: async (input) => {
+    call: async (input, { turns }) => {
       const ctx = JSON.parse(input)
       if (script.length === 1) {
         assert.match(ctx.correction, /no tools/)
-        assert.match(ctx.plan, /portfolio/)
-        assert.equal(ctx.results.length, files.length)
+        // Its own earlier steps are in the conversation, with what each one returned.
+        assert.equal(turns.length, 2)
+        assert.match(JSON.stringify(turns[1].step), /portfolio/)
+        assert.equal(JSON.parse(turns[1].input).results.length, files.length)
         assert.equal(ctx.toolsLeft, 1)
         assert.equal(ctx.callsLeft, 1)
         assert.deepEqual(ctx.staged, [])
@@ -494,17 +502,13 @@ test('portfolio reads survive a missing path, overlapping batches and a later re
     call: async (input) => {
       const state = JSON.parse(input)
       if (script.length === 3) {
-        assert.match(input, /Home/)
-        assert.match(input, /Hello, Rally/)
-        assert.match(input, /min-height/)
         assert.match(
           state.results.find((r: { path: string }) => r.path === missing.path).error,
           /unavailable/,
         )
       }
       if (script.length === 1) {
-        assert.equal(state.results.filter((r: { path: string }) => r.path === navbar.path).length, 1)
-        assert.match(state.nextStep, /Use the results/)
+        assert.match(state.nextStep, /Use what they returned/)
       }
       return script.shift()
     },
@@ -552,7 +556,7 @@ test('unchanged inspection loops stop with the tool and path after one correctiv
       ...options,
       call: async (input) => {
         calls++
-        if (calls === 3) assert.match(JSON.parse(input).nextStep, /Use the results/)
+        if (calls === 3) assert.match(JSON.parse(input).nextStep, /Use what they returned/)
         return step('continue', [read])
       },
     }),
@@ -566,16 +570,14 @@ test('Plan finalizes from the existing source after a repeated read', async () =
   const result = await runAgent({
     ...options,
     plan: true,
-    compactContext: true,
-    async call(input, writeOnly) {
+    async call(input, { final }) {
       calls++
       if (calls < 3) {
-        assert.equal(writeOnly, false)
+        assert.equal(final, false)
         return step('continue', [read])
       }
-      assert.equal(writeOnly, true)
+      assert.equal(final, true)
       assert.match(JSON.parse(input).nextStep, /deliver the plan/)
-      assert.match(input, /Hello, Rally/)
       return step('plan', [], 'Change the heading in src/App.tsx and check the preview.')
     },
     check: async () => assert.fail('Plan never checks edits'),
@@ -597,10 +599,9 @@ test('a focused navbar edit can finish in a single request with the current sour
     async call(input) {
       calls++
       const state = JSON.parse(input)
-      assert.equal(state.results.length, 1)
-      assert.equal(state.results[0].path, nav.path)
-      assert.equal(state.results[0].result.text, nav.text)
-      assert.equal(state.toolsLeft, options.tools - 1)
+      assert.deepEqual(state.focus, [nav.path])
+      assert.equal(state.projectFiles.find((f: { path: string }) => f.path === nav.path).text, nav.text)
+      assert.equal(state.toolsLeft, options.tools)
       return step('finish', [{ ...edit, path: nav.path }])
     },
   })
@@ -643,7 +644,7 @@ test('retry uses bounded failed history from this author and thread and refreshe
   assert.equal(result.kind, 'ask')
 })
 
-test('the last two edit requests prioritize finishing and compiler repair', async () => {
+test('only the last edit request has to end the task, after compiler repair', async () => {
   const script = [
     step('continue', [read]),
     step('finish', [{ ...edit, text: '{' }]),
@@ -652,8 +653,8 @@ test('the last two edit requests prioritize finishing and compiler repair', asyn
   const result = await runAgent({
     ...options,
     calls: 3,
-    async call(input, finalize) {
-      assert.equal(finalize, script.length <= 2)
+    async call(input, { final }) {
+      assert.equal(final, script.length === 1)
       if (script.length === 1) assert.ok(JSON.parse(input).diagnostics.length)
       return script.shift()
     },
@@ -746,7 +747,7 @@ test('budget recovery excludes broken drafts, cancelled requests and rolled-back
   assert.equal(limited.kind, 'partial')
 })
 
-test('a retry can inspect the rest of a small project in one batch and recover from an empty finish', async () => {
+test('a retry carries the failed goal and recovers from an empty finish', async () => {
   const navbar = { ...app, id: 'nav', path: 'src/components/Navbar.tsx' }
   const prior: Post = {
     ...post,
@@ -761,50 +762,85 @@ test('a retry can inspect the rest of a small project in one batch and recover f
     base: [...base, navbar],
     scope: [navbar.id],
     context: { request: next.prompt, ...memoryContext(next, [prior]) },
-    async call(input, finalize, prepare) {
+    async call(input) {
       const state = JSON.parse(input)
-      calls++
-      assert.equal(state.retry.editGoal, prior.prompt)
-      assert.equal(state.results[0].path, navbar.path)
-      assert.equal(finalize, true)
-      assert.deepEqual(
-        state.results.map((r: { path: string }) => r.path).sort(),
-        [...state.paths].sort(),
-      )
       assert.deepEqual(state.staged, [])
-      if (calls === 1) {
-        assert.equal(prepare, true)
-        return step('plan', [], 'Check the active state on scroll.')
+      if (++calls === 1) {
+        assert.equal(state.retry.editGoal, prior.prompt)
+        assert.ok(state.projectFiles.some((f: { path: string }) => f.path === navbar.path))
+        return step('finish')
       }
-      assert.equal(prepare, false)
-      assert.match(state.plan, /active state/)
-      if (calls === 2) return step('finish')
-      assert.match(state.correction, /no edits/)
+      assert.match(state.correction, /no file has changed/)
       return step('finish', [{ ...edit, path: navbar.path }])
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.equal(calls, 3)
+  assert.equal(calls, 2)
   assert.equal(result.changes?.[0].after?.path, navbar.path)
 })
 
-test('empty finishes cannot loop, publish an empty draft or spend beyond the task limit', async () => {
-  let calls = 0
-  await assert.rejects(
-    runAgent({
+test('an edit that changes nothing is asked for once, then reported as not done', async () => {
+  // Reproduces "I replaced the broken scene": the file was rewritten with identical text.
+  const claims = 'I replaced the broken scene with a cleaner layout.'
+  const rewrite = { tool: 'write_file', path: app.path, text: app.text }
+  for (const steps of [
+    [step('finish'), step('finish')],
+    [step('finish', [rewrite], claims), step('finish', [], claims)],
+    [step('finish', [], 'I am leaving the current draft in place.'), step('finish', [], 'Done.')],
+  ]) {
+    const events: string[] = []
+    const inputs: string[] = []
+    const log: { saw?: unknown[] }[] = []
+    const rewrites = steps[0].tools.length
+    const result = await runAgent({
       ...options,
       context: { request: 'Fix src/App.tsx' },
-      async call() {
-        calls++
-        return step('finish')
+      steps: log,
+      activity: (s) => events.push(s),
+      async call(input) {
+        inputs.push(input)
+        return steps.shift()
       },
       async check() {
         return assert.fail('empty draft reached the compiler')
       },
-    }),
-    /no changes/,
-  )
-  assert.equal(calls, 2)
+    })
+    assert.equal(inputs.length, 2)
+    assert.match(JSON.parse(inputs[1]).correction, /no file has changed/)
+    assert.equal(result.kind, 'blocked')
+    assert.equal(result.changes, undefined)
+    assert.match(result.reply, /No files changed/)
+    assert.doesNotMatch(result.reply, /replaced|leaving|Done/)
+    assert.ok(!events.some((e) => e.startsWith('Replaced')))
+    if (rewrites) {
+      assert.ok(events.includes('No change to src/App.tsx · identical text'))
+      assert.match(inputs[1], /Identical to the current file/)
+      assert.deepEqual(log[0].saw, [{ tool: 'write_file', path: app.path, unchanged: true }])
+    }
+  }
+})
+
+test('an answer after an edit that changed nothing says so, while a plain answer stands', async () => {
+  const rewrite = { tool: 'write_file', path: app.path, text: app.text }
+  const script = [
+    step('continue', [rewrite]),
+    step('answer', [], 'I rebuilt the page.'),
+    step('answer', [], 'The heading already matches the request.'),
+  ]
+  const result = await runAgent({ ...options, call: async () => script.shift() })
+  assert.equal(script.length, 0)
+  assert.equal(result.kind, 'answer')
+  assert.equal(result.reply, '**No files changed.** The heading already matches the request.')
+  const plain = await runAgent({ ...options, call: async () => step('answer', [], 'It counts clicks.') })
+  assert.equal(plain.reply, 'It counts clicks.')
+})
+
+test('an answer after staged edits is checked and offered like a finish', async () => {
+  const script = [step('continue', [edit]), step('answer', [], 'Updated the title.')]
+  const result = await runAgent({ ...options, call: async () => script.shift() })
+  assert.equal(result.kind, 'finish')
+  assert.ok(result.compiled)
+  assert.match(result.reply, /Updated the title\./)
 })
 
 test('clarification after a valid edit preserves the question and compiled work only for manual review', async () => {
@@ -828,24 +864,25 @@ test('clarification after a valid edit preserves the question and compiled work 
   assert.match(app.text, /Hello, Rally/)
 })
 
-test('automatic inspection stays bounded for larger projects and explicit read-only work', async () => {
-  const large = { ...app, id: 'large', path: 'src/large.ts', text: 'x'.repeat(8001) }
-  for (const plan of [true, false]) {
-    let calls = 0
-    await runAgent({
-      ...options,
-      plan,
-      base: plan ? base : [...base, large],
-      context: { request: 'Explain src/App.tsx' },
-      async call(input, finalize) {
-        if (++calls === 1) return step('continue', [{ ...read, path: 'src/main.tsx' }])
-        assert.equal(finalize, false)
-        assert.equal(JSON.parse(input).results.length, 2)
+test('files too large for the opening message are named but read only on request', async () => {
+  const large = { ...app, id: 'large', path: 'src/large.ts', text: 'x'.repeat(30_000) }
+  let calls = 0
+  const result = await runAgent({
+    ...options,
+    contextTokens: 12_000,
+    base: [...base, large],
+    context: { request: 'Explain src/large.ts' },
+    async call(input) {
+      if (++calls === 1) {
+        assert.ok(JSON.parse(input).paths.includes(large.path))
         assert.doesNotMatch(input, /xxxxxxxxxx/)
-        return step('answer', [], 'This app renders a counter.')
-      },
-    })
-  }
+        return step('continue', [{ ...read, path: large.path }])
+      }
+      assert.equal(JSON.parse(input).results[0].result.text, large.text)
+      return step('answer', [], 'It is one long line.')
+    },
+  })
+  assert.equal(result.kind, 'answer')
 })
 
 test('a bare retry of failed edits follows the last relevant task and preserves question and author boundaries', () => {
@@ -876,27 +913,6 @@ test('a bare retry of failed edits follows the last relevant task and preserves 
   )
 })
 
-test('focused edits can acquire the remaining files locally on the second step', async () => {
-  let calls = 0
-  const result = await runAgent({
-    ...options,
-    context: { request: 'Update the heading in src/App.tsx' },
-    async call(input, finalize) {
-      const state = JSON.parse(input)
-      if (++calls === 1) {
-        assert.equal(state.results.length, 1)
-        return step('continue', [{ ...read, path: 'src/style.css' }])
-      }
-      assert.equal(finalize, true)
-      assert.equal(state.results.length, 3)
-      assert.ok(state.results.some((r: { path: string }) => r.path === 'src/main.tsx'))
-      return step('finish', [edit])
-    },
-  })
-  assert.equal(result.kind, 'finish')
-  assert.equal(calls, 2)
-})
-
 test('older feedback on a retry is scoped to the requester, thread and touched files', () => {
   const retry = { ...post, prompt: 'Please retry' }
   const latest: Post = {
@@ -923,33 +939,6 @@ test('older feedback on a retry is scoped to the requester, thread and touched f
   assert.equal(context.retry?.editGoal, latest.prompt)
 })
 
-test('a component read includes matching default styles without granting CSS writes', async () => {
-  const navbar = {
-    ...app,
-    id: 'nav',
-    path: 'src/Navbar.tsx',
-    text: '<nav className="island menu"></nav>',
-  }
-  const css = { ...app, id: 'style', path: 'src/menu.css', text: '.menu { font-weight: bold; }' }
-  const result = await runAgent({
-    ...options,
-    base: [...base, navbar, css],
-    scope: [navbar.id],
-    context: { request: 'Fix src/Navbar.tsx' },
-    async call(input) {
-      const state = JSON.parse(input)
-      assert.deepEqual(
-        state.results.map((r: { path: string }) => r.path),
-        [navbar.path, css.path],
-      )
-      assert.ok(state.readOnlyPaths.includes(css.path))
-      assert.equal(state.toolsLeft, options.tools - 2)
-      return step('ask', [], 'Should the navigation float?')
-    },
-  })
-  assert.equal(result.kind, 'ask')
-})
-
 test('a compiled retry with related feedback completes without a further paid review', async () => {
   const retry = { ...post, prompt: 'try again please' }
   const failed: Post = {
@@ -964,16 +953,13 @@ test('a compiled retry with related feedback completes without a further paid re
   const result = await runAgent({
     ...options,
     context,
-    async call(input, finalize, prepare) {
+    async call(input) {
       calls++
-      assert.ok(calls <= 2)
-      assert.equal(finalize, true)
       assert.deepEqual(JSON.parse(input).retry.relatedReports, [prior.prompt])
-      if (prepare) return step('plan', [], 'Shorten the heading.')
       return step('finish', [{ ...edit, text: 'Hi' }])
     },
   })
-  assert.equal(calls, 2)
+  assert.equal(calls, 1)
   assert.equal(result.kind, 'finish')
   assert.ok(result.compiled)
   assert.match(result.changes![0].after!.text, /<h1>Hi<\/h1>/)
@@ -1006,14 +992,14 @@ test('a new app plans the complete brief and resumes the current file group afte
     ...options,
     context: { request: appBrief },
     activity: (s) => events.push(s),
-    async call(input, _write, _prepare, _batch, stage) {
+    async call(input, { stage }) {
       const state = JSON.parse(input)
       assert.equal(state.request, appBrief)
       calls++
       assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
       if (stage.type === 'outline') {
         assert.equal(state.modules.length, 5)
-        assert.equal(state.results.length, 3)
+        assert.equal(state.projectFiles.length, 3)
         return outline
       }
       assert.deepEqual(state.currentGroup.paths, stage.paths)
@@ -1039,7 +1025,7 @@ test('file groups cannot overwrite earlier work and the agent can repair a faile
   const result = await runAgent({
     ...options,
     context: { request: appBrief },
-    async call(input, _write, _prepare, _batch, stage) {
+    async call(input, { stage }) {
       calls++
       if (stage?.type === 'outline') return outline
       if (stage?.type === 'files') {
@@ -1073,7 +1059,7 @@ test('the starter workflow cannot bypass plan mode, write scope or the existing 
       ...options,
       ...override,
       context: { request: appBrief },
-      async call(_input, _write, _prepare, _batch, stage) {
+      async call(_input, { stage }) {
         assert.equal(stage, undefined)
         return step('ask', [], 'Which layout?')
       },
@@ -1100,7 +1086,7 @@ test('the file plan respects questions, explicit paths and attached context', as
     const result = await runAgent({
       ...options,
       context,
-      async call(_input, _write, _prepare, _batch, stage) {
+      async call(_input, { stage }) {
         assert.equal(stage, undefined)
         return step('answer', [], 'Here is the approach.')
       },
@@ -1116,7 +1102,7 @@ test('the stylesheet receives the actual header and sidebar hierarchy, including
   await runAgent({
     ...options,
     context: { request: appBrief },
-    async call(input, _write, _prepare, _batch, stage) {
+    async call(input, { stage }) {
       assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
       if (stage.type === 'outline') return outline
       const group = groupResponse(stage.paths)
@@ -1150,7 +1136,7 @@ test('an ordinary edit can stage multiple batches even when all source files hav
   let calls = 0
   const result = await runAgent({
     ...options,
-    async call(_input, writeOnly, _prepare, batch) {
+    async call(_input, { final }) {
       switch (++calls) {
         case 1:
           return step(
@@ -1158,8 +1144,7 @@ test('an ordinary edit can stage multiple batches even when all source files hav
             base.filter((f) => !f.folder).map((f) => ({ ...read, path: f.path })),
           )
         case 2:
-          assert.equal(writeOnly, true)
-          assert.equal(batch, true)
+          assert.equal(final, false)
           return step('continue', [edit])
         case 3:
           return step('finish', [{ tool: 'write_file', path: 'src/style.css', text: 'body{margin:0}' }])
@@ -1186,7 +1171,7 @@ test('retry after an interrupted generation carries the full build brief before 
   const result = await runAgent({
     ...options,
     context,
-    async call(input, _write, _prepare, _batch, stage) {
+    async call(input, { stage }) {
       assert.equal(JSON.parse(input).request, appBrief)
       assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
       if (stage.type === 'outline') return outline
@@ -1203,7 +1188,7 @@ test('repeated output limits preserve a valid earlier group for review only', as
   const result = await runAgent({
     ...options,
     context: { request: appBrief },
-    async call(_input, _write, _prepare, _batch, stage) {
+    async call(_input, { stage }) {
       calls++
       assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
       if (stage.type === 'outline') return outline
@@ -1211,7 +1196,8 @@ test('repeated output limits preserve a valid earlier group for review only', as
       return groupResponse(stage.paths)
     },
   })
-  assert.equal(calls, 4)
+  // Two smaller retries, then the finished group is kept.
+  assert.equal(calls, 5)
   assert.equal(result.kind, 'partial')
   assert.equal(result.changes?.length, 3)
   assert.ok(result.compiled)
@@ -1248,105 +1234,6 @@ const workspaceOptions = {
     return assert.fail('workspace drafts are not bundled')
   },
 }
-test('compact tasks break repeated file reads even with new terminal results between them', async (t) => {
-  const first = {
-    id: 'settings',
-    path: 'src/settings.ts',
-    folder: false,
-    text: 'export const enabled = false\n' + '// other settings\n'.repeat(620),
-  }
-  const second = {
-    id: 'service',
-    path: 'src/service.ts',
-    folder: false,
-    text: 'export const timeout = 10\n' + '// service details\n'.repeat(620),
-  }
-  const firstRead = { ...read, path: first.path }
-  const secondRead = { ...read, path: second.path }
-  const diagnostic = { tool: 'run_command', command: 'npm run typecheck' }
-  const fix = { ...edit, path: second.path, match: 'timeout = 10', text: 'timeout = 20' }
-  const dependency = { tool: 'add_package', name: 'dayjs' }
-  const version = '1.11.13'
-  const { withDependency } = await import('../../backend/src/agent/packages.ts')
-
-  for (const scenario of ['edit', 'empty response', 'unchanged dependency']) {
-    await t.test(scenario, async () => {
-      const recover = scenario !== 'empty response'
-      const existingDependency = scenario === 'unchanged dependency'
-      const events: string[] = []
-      const script = [
-        step('continue', [firstRead]),
-        step('continue', [secondRead]),
-        step('continue', [firstRead]),
-        step('continue', [diagnostic]),
-        step('continue', [secondRead]),
-        ...(existingDependency ? [step('continue', [dependency])] : []),
-        recover
-          ? step('continue', [fix])
-          : step('continue', [], 'I will update the setting in the next step.'),
-        ...(recover ? [step('finish')] : []),
-      ]
-      const result = await runAgent({
-        ...workspaceOptions,
-        base: [
-          ...vite.map((file) =>
-            existingDependency && file.path === 'package.json'
-              ? { ...file, text: withDependency(file.text, dependency.name, version) }
-              : file,
-          ),
-          first,
-          second,
-        ],
-        scope: [...workspaceOptions.scope, first.id, second.id],
-        calls: 10,
-        context: { request: 'Increase the service timeout' },
-        contextTokens: 12_000,
-        compactContext: true,
-        activity: (event) => events.push(event),
-        async resolvePackage() {
-          return version
-        },
-        async runCommand() {
-          return { exitCode: 0, timedOut: false, output: 'OK', seconds: 1, files: [], deletes: [] }
-        },
-        async call(input, writeOnly) {
-          assert.ok(script.length)
-          const state = JSON.parse(input)
-          const response = script.shift()!
-          if (
-            response.tools.includes(dependency) ||
-            response.tools.includes(fix) ||
-            (!recover && !script.length)
-          ) {
-            assert.equal(writeOnly, true)
-            assert.match(
-              state.nextStep,
-              existingDependency && response.tools.includes(fix)
-                ? /already up to date/
-                : /Stage a concrete edit/,
-            )
-            assert.match(input, /timeout = 10/)
-          }
-          if (response.kind === 'finish') {
-            assert.equal(writeOnly, false)
-            assert.equal(state.staged[0], second.path)
-          }
-          return response
-        },
-      })
-      assert.equal(script.length, 0)
-      assert.equal(result.kind, recover ? 'finish' : 'blocked')
-      if (recover) assert.match(result.changes![0].after!.text, /timeout = 20/)
-      else assert.match(result.reply, /revisiting the same files/)
-      if (existingDependency) {
-        assert.equal(result.changes?.length, 1)
-        assert.ok(events.includes('Package already up to date · dayjs'))
-        assert.ok(!events.some((event) => event.startsWith('Added package')))
-      }
-    })
-  }
-})
-
 test('add_package pins the registry version in package.json for workspace projects', async () => {
   const looked: string[] = []
   const events: string[] = []
@@ -1415,61 +1302,30 @@ test('a passing npm test that ran no tests is recognised, and requests for tests
   assert.ok(!asksForTests('Show the latest expenses first and add a contest banner'))
 })
 
-test('rereading a file already changed in the draft reuses draftFiles instead of reading it', async () => {
+test('rereading a file changed in this task returns its current text', async () => {
   const events: string[] = []
   const inputs: string[] = []
   const result = await runAgent({
     ...workspaceOptions,
-    context: { request: 'Add a helper module' },
+    context: { request: 'Rename the title and add a helper' },
     activity: (s) => events.push(s),
     async call(input) {
       inputs.push(input)
       if (inputs.length === 1)
         return step('continue', [
+          edit,
           { tool: 'create_file', path: 'src/helper.ts', text: 'export const one = 1\n' },
         ])
       if (inputs.length === 2)
-        return step('continue', [{ tool: 'read_file', path: 'src/helper.ts', start: 0, end: 0 }])
+        return step('continue', [read, { ...read, path: 'src/helper.ts', start: 1, end: 1 }])
       return step('finish', [])
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.ok(events.includes('Reused src/helper.ts'))
-  assert.ok(!events.includes('Read src/helper.ts'))
-  const third = JSON.parse(inputs[2])
-  assert.equal(third.draftFiles[0].path, 'src/helper.ts')
-  assert.ok(
-    third.results.some(
-      (r: { path?: string; result?: { note?: string } }) =>
-        r.path === 'src/helper.ts' && r.result?.note === 'The current text is in draftFiles.',
-    ),
-  )
-})
-
-test('a staged file outside a compact prompt can still be read from the draft', async () => {
-  const path = 'src/helper.ts'
-  const inputs: string[] = []
-  const result = await runAgent({
-    ...workspaceOptions,
-    contextTokens: 12_000,
-    compactContext: true,
-    context: { request: 'Add a helper module' },
-    async call(input) {
-      inputs.push(input)
-      if (inputs.length === 1)
-        return step('continue', [
-          { tool: 'create_file', path, text: 'export const one = 1\n' + '// retained\n'.repeat(1000) },
-        ])
-      if (inputs.length === 2) return step('continue', [{ tool: 'read_file', path, start: 1, end: 1 }])
-      return step('finish', [])
-    },
-  })
-  assert.equal(result.kind, 'finish')
-  const second = JSON.parse(inputs[1])
-  assert.ok(second.staged.includes(path))
-  assert.equal(second.draftFiles, undefined)
-  const observation = JSON.parse(inputs[2]).results.find((r: { path?: string }) => r.path === path)
-  assert.match(observation.result.text, /export const one = 1/)
+  const [page, helper] = JSON.parse(inputs[2]).results
+  assert.match(page.result.text, /Updated title/)
+  assert.equal(helper.result.text, 'export const one = 1')
+  assert.ok(events.includes('Read src/App.tsx'))
 })
 
 test('write_file and create_file both create new paths and replace existing files only after a full read', () => {
@@ -1518,40 +1374,27 @@ test('write_file on a new path keeps the batch and is reported as created', asyn
   assert.ok(!events.some((e) => e.startsWith('Batch discarded')))
 })
 
-test('ranged rereads of draft files reuse context; ranged reads of project files return text', async () => {
+test('ranged reads of project files return text, and a file read in ranges can still be replaced', async () => {
   const events: string[] = []
-  let n = -1
+  const script = [
+    step('continue', [{ tool: 'read_file', path: 'src/style.css', start: 2, end: 4 }]),
+    step('finish', [
+      {
+        tool: 'write_file',
+        path: 'src/App.tsx',
+        text: 'export default function App() { return null }\n',
+      },
+    ]),
+  ]
   const result = await runAgent({
     ...workspaceOptions,
-    // With a context budget every project file is in projectFiles and counts as read.
-    contextTokens: 900_000,
     context: { request: 'Rewrite the app heading' },
     activity: (s) => events.push(s),
-    async call() {
-      n++
-      if (n === 0)
-        return step('continue', [
-          { tool: 'edit_file', path: 'src/App.tsx', match: 'Hello, Rally.', text: 'Pocket Budget' },
-        ])
-      if (n === 1)
-        return step('continue', [
-          { tool: 'read_file', path: 'src/App.tsx', start: 1, end: 5 },
-          { tool: 'read_file', path: 'src/style.css', start: 2, end: 4 },
-        ])
-      return step('finish', [
-        {
-          tool: 'write_file',
-          path: 'src/App.tsx',
-          text: 'export default function App() { return null }\n',
-        },
-      ])
-    },
+    call: async () => script.shift(),
   })
   assert.equal(result.kind, 'finish')
-  assert.ok(events.includes('Reused src/App.tsx'))
   // A line range of an unchanged project file is read for real: models loop on a note.
   assert.ok(events.includes('Read src/style.css'))
-  assert.ok(!events.includes('Read src/App.tsx'))
   assert.ok(events.includes('Replaced src/App.tsx'))
 })
 
@@ -1584,7 +1427,7 @@ test('a new Vite app plans packages, adds them once and shares them with every f
         throw new (await import('@rally/shared')).Problem('No npm package is named ' + name + '.')
       return name === 'antd' ? '6.7.4' : '6.1.0'
     },
-    async call(input, _write, _prepare, _batch, stage) {
+    async call(input, { stage }) {
       assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
       if (stage.type === 'outline')
         return { ...outline, packages: ['antd', '@ant-design/icons', 'antd', 'not-a-real-package'] }
@@ -1654,10 +1497,10 @@ test('run_command results join the draft and read-only files stay unchanged', as
         deletes: [],
       }
     },
-    async call(input) {
-      const state = JSON.parse(input)
-      const ran = state.results?.find((r: { tool: string }) => r.tool === 'run_command')
-      if (!ran) return step('continue', [{ tool: 'run_command', command: 'npm install dayjs' }])
+    async call(input, { turns }) {
+      if (!turns.length) return step('continue', [{ tool: 'run_command', command: 'npm install dayjs' }])
+      if (turns.length > 1) return step('finish')
+      const [ran] = JSON.parse(input).results
       assert.deepEqual(ran.result.changed, ['package.json', 'package-lock.json'])
       assert.deepEqual(ran.result.rejected, ['vite.config.ts'])
       return step('finish')
@@ -1677,76 +1520,41 @@ test('run_command results join the draft and read-only files stay unchanged', as
   )
 })
 
-test('a repeated terminal diagnostic reuses its output and stops with a report', async () => {
+test('a repeated terminal diagnostic stops the task after one correction', async () => {
   const diagnostic = { tool: 'run_command', command: 'npm run typecheck' }
-  const output = 'src/App.tsx(9,7): error TS1005'
-  const events: string[] = []
-  let calls = 0
   let runs = 0
-  const result = await runAgent({
-    ...workspaceOptions,
-    context: { request: 'Fix the error in the terminal' },
-    contextTokens: 12_000,
-    compactContext: true,
-    activity: (s) => events.push(s),
-    async runCommand() {
-      runs++
-      return { exitCode: 1, timedOut: false, output, seconds: 1, files: [], deletes: [] }
-    },
-    async call(input, writeOnly) {
-      calls++
-      if (calls === 3) {
-        const state = JSON.parse(input)
-        assert.equal(writeOnly, false)
-        assert.match(state.nextStep, /try a different diagnostic/)
-        const commands = state.results.filter((r: { tool: string }) => r.tool === 'run_command')
-        assert.equal(commands.length, 1)
-        assert.equal(commands[0].result.output, output)
-        assert.equal(commands[0].note, 'Reused the previous result from this draft.')
-      }
-      return step('continue', [diagnostic])
-    },
-  })
-  assert.equal(calls, 3)
-  assert.equal(runs, 1)
-  assert.equal(result.kind, 'blocked')
-  assert.equal(result.changes, undefined)
-  assert.match(result.reply, /`npm run typecheck` exited 1/)
-  assert.ok(events.some((event) => event.startsWith('Reused command result')))
+  await assert.rejects(
+    runAgent({
+      ...workspaceOptions,
+      context: { request: 'Fix the error in the terminal' },
+      async runCommand() {
+        runs++
+        return { exitCode: 1, timedOut: false, output: 'TS1005', seconds: 1, files: [], deletes: [] }
+      },
+      async call(input) {
+        if (runs === 2) assert.match(JSON.parse(input).nextStep, /You repeated earlier steps/)
+        return step('continue', [diagnostic])
+      },
+    }),
+    /repeated prior steps.*run_command/,
+  )
+  assert.equal(runs, 3)
 })
 
-test('a terminal diagnostic runs again after an intervening command or edit', async () => {
-  const diagnostic = { tool: 'run_command', command: 'npm test' }
-  const install = { tool: 'run_command', command: 'npm install' }
-  const fixture = { path: 'src/math.ts', text: 'export const answer = 41\n', id: 'math', folder: false }
-  const fixed = fixture.text.replace('41', '42')
-  const runs: string[] = []
+test('an oversized command is refused with the way to make the edit', async () => {
   const script = [
-    step('continue', [diagnostic]),
-    step('continue', [diagnostic]),
-    step('continue', [install, diagnostic]),
-    step('finish', [{ tool: 'write_file', path: fixture.path, text: fixed }, diagnostic]),
+    step('continue', [{ tool: 'run_command', command: 'python - ' + 'x'.repeat(5000) }]),
+    step('finish', [edit]),
   ]
   const result = await runAgent({
     ...workspaceOptions,
-    base: [...vite, fixture],
-    scope: [...workspaceOptions.scope, fixture.id],
-    context: { request: 'Fix the test failure in src/math.ts' },
-    contextTokens: 12_000,
-    compactContext: true,
-    async runCommand(files, command) {
-      const text = files.find(({ path }) => path === fixture.path)?.text
-      runs.push(command)
-      const exitCode = command === diagnostic.command && text !== fixed ? 1 : 0
-      return { exitCode, timedOut: false, output: '', seconds: 1, files: [], deletes: [] }
-    },
-    async call() {
+    runCommand: async () => assert.fail('the command must not run'),
+    async call(input) {
+      if (script.length === 1) assert.match(input, /4,000 characters.*edit_file/)
       return script.shift()
     },
   })
-  assert.deepEqual(runs, ['npm test', 'npm install', 'npm test', 'npm test'])
   assert.equal(result.kind, 'finish')
-  assert.equal(result.changes?.[0]?.after?.text, fixed)
 })
 
 test('instant projects have no command runner', async () => {
@@ -1796,7 +1604,7 @@ test('workspace drafts are checked with their own scripts and repaired', async (
 
 // Reproduces the "update everything in packages" request: installs change nothing, so the task
 // reports what it checked instead of failing with "No changes were applied".
-test('a task whose commands show nothing needs changing succeeds with a report', async () => {
+test('a task whose commands show nothing needs changing reports that no files changed', async () => {
   const run = async () => ({
     exitCode: 0,
     timedOut: false,
@@ -1805,33 +1613,32 @@ test('a task whose commands show nothing needs changing succeeds with a report',
     files: [],
     deletes: [],
   })
-  let calls = 0
-  const silent = await runAgent({
+  const silent = [
+    step('continue', [{ tool: 'run_command', command: 'npm install' }]),
+    step('finish'),
+    step('finish'),
+  ]
+  const installed = await runAgent({
     ...workspaceOptions,
     context: { request: 'Run the installs and update everything in packages' },
     runCommand: run,
-    async call() {
-      calls++
-      if (calls === 1)
-        return step('continue', [{ ...read }, { tool: 'run_command', command: 'npm install' }])
-      return step('finish')
-    },
+    call: async () => silent.shift(),
   })
-  assert.equal(silent.kind, 'answer')
-  assert.match(silent.reply, /No file changes were needed/)
-  assert.match(silent.reply, /`npm install` exited 0/)
+  assert.equal(installed.kind, 'answer')
+  assert.match(installed.reply, /^\*\*No files changed\.\*\*/)
+  assert.match(installed.reply, /`npm install` exited 0/)
+  const answered = [
+    step('continue', [{ tool: 'run_command', command: 'npm outdated' }]),
+    step('answer', [], 'All packages are current.'),
+  ]
   const explained = await runAgent({
     ...workspaceOptions,
     context: { request: 'Check the packages' },
     runCommand: run,
-    async call(input) {
-      if (!JSON.parse(input).results?.length)
-        return step('continue', [{ tool: 'run_command', command: 'npm outdated' }])
-      return step('finish', [], 'All packages are current and the build passes.')
-    },
+    call: async () => answered.shift(),
   })
   assert.equal(explained.kind, 'answer')
-  assert.match(explained.reply, /^All packages are current/)
+  assert.equal(explained.reply, 'All packages are current.')
 })
 
 test('workspace drafts without check scripts say they were not checked', async () => {
@@ -1839,8 +1646,8 @@ test('workspace drafts without check scripts say they were not checked', async (
     ...workspaceOptions,
     verify: true,
     verifyCommand: () => undefined,
-    async call(input) {
-      if (!JSON.parse(input).results?.length) return step('continue', [{ ...read }])
+    async call(_input, { turns }) {
+      if (!turns.length) return step('continue', [{ ...read }])
       return step('finish', [{ ...edit }])
     },
   })
@@ -1894,12 +1701,12 @@ test('chat answers in one call without reading files, even when a file is named'
     async check() {
       return assert.fail('chat never compiles')
     },
-    async call(input, _write, _prepare, _batch, stage) {
+    async call(input, { stage }) {
       stages.push(stage?.type)
       const state = JSON.parse(input)
       assert.ok(state.paths.includes('src/App.tsx'))
       assert.equal(state.results, undefined)
-      assert.doesNotMatch(input, /Hello, Rally/)
+      assert.match(input, /Hello, Rally/)
       return {
         kind: 'answer',
         tools: [],
@@ -1940,44 +1747,152 @@ test('the chat response format is strict and streams like other answers', async 
 })
 
 // Project files and the conversation travel in context, as in other coding assistants.
-test('project files arrive in context, so edits need no read steps and stay current', async () => {
-  const inputs: Record<string, any>[] = []
-  const events: string[] = []
+test('a task is one growing conversation: files once, then each step with what it returned', async () => {
+  const sent: { input: string; turns: { input: string; step: object }[] }[] = []
+  const script = [
+    step('continue', [read], 'Checking the heading.'),
+    step('continue', [edit], 'Changed the heading. Next the final wording.'),
+    step('finish', [{ ...edit, match: 'Updated title', text: 'Final title' }]),
+  ]
+  const steps = script.slice()
   const result = await runAgent({
     ...options,
-    contextTokens: 900_000,
     context: { request: 'Rename the title in App.tsx' },
-    activity: (s) => events.push(s),
-    async call(input) {
-      const state = JSON.parse(input)
-      inputs.push(state)
-      if (inputs.length === 1) {
-        assert.equal(Object.keys(state)[0], 'projectFiles')
-        assert.deepEqual(
-          state.projectFiles.map((f: { path: string }) => f.path),
-          ['src/App.tsx', 'src/main.tsx', 'src/style.css'],
-        )
-        return step('continue', [{ ...read }])
-      }
-      if (inputs.length === 2) {
-        assert.deepEqual(state.results.at(-1).result, {
-          unchanged: true,
-          note: 'The full text is in projectFiles.',
-        })
-        return step('continue', [{ ...edit }])
-      }
-      if (inputs.length === 3) {
-        assert.match(state.draftFiles[0].text, /Updated title/)
-        return step('finish', [
-          { tool: 'edit_file', path: app.path, match: 'Updated title', text: 'Final title' },
-        ])
-      }
-      return assert.fail('no further calls')
+    async call(input, { turns }) {
+      sent.push({ input, turns })
+      return script.shift()
     },
   })
   assert.equal(result.kind, 'finish')
   assert.match(result.changes![0].after!.text, /Final title/)
-  assert.ok(!events.some((e) => e.startsWith('Read ')), events.join('\n'))
+  const opening = JSON.parse(sent[0].input)
+  assert.equal(Object.keys(opening)[0], 'projectFiles')
+  assert.deepEqual(
+    opening.projectFiles.map((f: { path: string }) => f.path),
+    ['src/App.tsx', 'src/main.tsx', 'src/style.css'],
+  )
+  // Later messages only answer the last step. The files and request are not sent again.
+  for (const { input } of sent.slice(1)) assert.doesNotMatch(input, /projectFiles":|"request"/)
+  assert.equal(JSON.parse(sent[1].input).results[0].result.note, 'The full text is in projectFiles.')
+  assert.deepEqual(JSON.parse(sent[2].input).results[0].result, { staged: app.path })
+  assert.deepEqual(JSON.parse(sent[2].input).staged, [app.path])
+  // Every earlier message stays exactly as it was sent, so the provider can cache it.
+  assert.deepEqual(
+    sent[2].turns.map((t) => t.input),
+    [sent[0].input, sent[1].input],
+  )
+  assert.deepEqual(
+    sent[2].turns.map((t) => t.step),
+    steps.slice(0, 2),
+  )
+})
+
+test('a long task condenses into a new conversation that opens with its current draft', async () => {
+  const events: string[] = []
+  let restarted: Record<string, any> | undefined
+  let n = 0
+  const result = await runAgent({
+    ...options,
+    calls: 12,
+    contextTokens: 900_000,
+    activity: (s) => events.push(s),
+    check: async () => [],
+    async call(input, { turns }) {
+      if (n && !turns.length) {
+        restarted = JSON.parse(input)
+        return step('finish', [], 'Added the data files.')
+      }
+      return step(
+        'continue',
+        [{ tool: 'create_file', path: `src/data${++n}.ts`, text: `// file ${n}\n`.repeat(9000) }],
+        'Added data file ' + n,
+      )
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.ok(events.includes('Condensing the earlier steps of this task'))
+  assert.equal(restarted!.draftFiles.length, n)
+  assert.equal(restarted!.request, post.prompt)
+  assert.deepEqual(restarted!.soFar.at(-1), 'Added data file ' + n)
+  assert.equal(restarted!.results[0].path, `src/data${n}.ts`)
+})
+
+test('a long task on a small context window condenses before a request stops fitting', async () => {
+  const { fitRequest } = await import('../../backend/src/agent/budget.ts')
+  const { agentRequest } = await import('../../backend/src/agent/azure.ts')
+  const { instructions } = await import('../../backend/src/agent/instructions.ts')
+  // GPT-OSS 120B: a 131k window that also has to hold the project files and a 32k reply.
+  const window = Math.floor(131_072 * 0.95)
+  const output = 32_000
+  const library = { ...app, id: 'lib', path: 'src/library.ts', text: '// shared code\n'.repeat(11_000) }
+  let n = 0,
+    restarts = 0
+  const result = await runAgent({
+    ...options,
+    base: [...base, library],
+    calls: 30,
+    tools: 60,
+    contextTokens: window,
+    outputTokens: output,
+    check: async () => [],
+    async call(input, { final, turns }) {
+      // Throws BudgetLimit when the request cannot fit.
+      fitRequest(
+        input,
+        (value, past) =>
+          agentRequest(
+            'https://example.test',
+            'gpt-oss-120b',
+            instructions(false, final),
+            value,
+            output,
+            {
+              final,
+              turns: past,
+            },
+          ),
+        10_000_000,
+        output,
+        window,
+        turns,
+      )
+      if (n && !turns.length) restarts++
+      if (++n === 16) return step('finish', [], 'Added the modules.')
+      return step(
+        'continue',
+        [{ tool: 'create_file', path: `src/part${n}.ts`, text: `// part ${n}\n`.repeat(900) }],
+        'Added part ' + n,
+      )
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.length, 15)
+  assert.ok(restarts > 0 && restarts < 8, String(restarts))
+})
+
+test('the output limit asks for smaller batches and resets once a step fits', async () => {
+  const { OutputLimit } = await import('../../backend/src/agent/budget.ts')
+  const targets: (number | undefined)[] = []
+  let n = 0
+  const result = await runAgent({
+    ...options,
+    calls: 20,
+    outputTokens: 32_000,
+    check: async () => [],
+    async call(input) {
+      const state = JSON.parse(input)
+      targets.push(state.batchTargetTokens)
+      // Overflows spread over one long task never end it.
+      if ([1, 3, 4, 6].includes(++n)) throw new OutputLimit()
+      if (n === 8) return step('finish', [], 'Added the modules.')
+      return step('continue', [
+        { tool: 'create_file', path: `src/m${n}.ts`, text: `export const m${n} = 1` },
+      ])
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.length, 3)
+  assert.deepEqual(targets, [undefined, 8960, undefined, 8960, 4480, undefined, 8960, undefined])
 })
 
 test('large projects put files named in the request first, within the context budget', async () => {
@@ -2001,7 +1916,7 @@ test('large projects put files named in the request first, within the context bu
     contextTokens: 80_000,
     chat: true,
     context: { request: 'Explain src/big.ts' },
-    async call(input, _w, _p, _b, stage) {
+    async call(input, { stage }) {
       assert.equal(stage?.type, 'chat')
       sent = JSON.parse(input).projectFiles.map((f: { path: string }) => f.path)
       return { kind: 'answer', tools: [], message: 'It exports x.', suggestion: '' }
@@ -2041,7 +1956,18 @@ test('failed turns stay in the conversation with their outcome but without disca
     prompt: 'Explain hooks',
     status: 'done',
     reply: 'Hooks let components keep state.',
-    steps: [{ note: 'Explained useState' }],
+    steps: [
+      {
+        note: 'Explained useState',
+        tools: ['read_file src/App.tsx', 'run_command npm test'],
+        saw: [
+          { tool: 'read_file', path: app.path, result: { text: 'an older version of the file' } },
+          { tool: 'write_file', path: app.path, staged: true },
+          { tool: 'run_command', command: 'npm test', result: { exitCode: 0, output: '3 passed' } },
+        ],
+        check: 'npm test passed',
+      },
+    ],
   }
   const context = memoryContext({ ...post, prompt: 'And now?' }, [done, failed])
   assert.deepEqual(
@@ -2052,7 +1978,16 @@ test('failed turns stay in the conversation with their outcome but without disca
     ],
   )
   assert.equal(context.recent![0].steps, undefined)
-  assert.deepEqual(context.recent![1].steps, done.steps)
+  // Earlier work keeps notes, commands and checks. Old file text and staged flags would mislead.
+  assert.deepEqual(context.recent![1].steps, [
+    {
+      note: 'Explained useState',
+      tools: ['read_file src/App.tsx', 'run_command npm test'],
+      commands: [{ command: 'npm test', exitCode: 0, output: '3 passed' }],
+      check: 'npm test passed',
+    },
+  ])
+  assert.doesNotMatch(JSON.stringify(context), /older version|staged/)
 })
 
 test('read_logs returns the running app status, console and browser errors', async () => {
@@ -2072,13 +2007,14 @@ test('read_logs returns the running app status, console and browser errors', asy
       reads++
       return logs
     },
-    async call(input) {
+    async call(input, { turns }) {
       const state = JSON.parse(input)
-      assert.deepEqual(state.app, { state: 'ready' })
-      assert.deepEqual(state.secrets, ['API_KEY'])
-      const read = state.results?.find((r: { tool: string }) => r.tool === 'read_logs')
-      if (!read) return step('continue', [{ tool: 'read_logs' }])
-      assert.deepEqual(read.result, logs)
+      if (!turns.length) {
+        assert.deepEqual(state.app, { state: 'ready' })
+        assert.deepEqual(state.secrets, ['API_KEY'])
+        return step('continue', [{ tool: 'read_logs' }])
+      }
+      assert.deepEqual(state.results[0].result, logs)
       return step('answer', [], 'App reads x before it loads.')
     },
   })
@@ -2230,6 +2166,13 @@ test('context parts split a measured request by what it contains', async () => {
   assert.ok(Math.abs(total - 10_000) <= 5, String(total))
   assert.ok(parts.files > parts.work && parts.work > parts.conversation)
   assert.ok(parts.instructions > 0 && parts.other > 0)
+  // Later steps of a task count as work, and the opening message is still split by content.
+  const later = contextParts('i'.repeat(1000), '{"results":[]}', 10_000, [
+    { input, step: { message: 'w'.repeat(20_000) } },
+  ])
+  const sum = Object.values(later).reduce((a, b) => a + b, 0)
+  assert.ok(Math.abs(sum - 10_000) <= 5, String(sum))
+  assert.ok(later.work > later.files && later.files > later.conversation)
 })
 
 test('a finish that only announces the work asks once for the edits', async () => {
@@ -2244,7 +2187,7 @@ test('a finish that only announces the work asks once for the edits', async () =
     activity: (s) => events.push(s),
     call: async () => script.shift(),
   })
-  assert.ok(events.includes('No edits received. Requesting a concrete change once.'))
+  assert.ok(events.includes('No file changed. Asking for a concrete change once.'))
   assert.equal(result.kind, 'finish')
   assert.match(result.reply, /Updated the title\./)
 })
@@ -2293,24 +2236,21 @@ test('a finish that says work remains keeps its edits and asks for the rest', as
   assert.match(result.reply, /I did not add email/)
 })
 
-test('two steps that only re-read known files end exploration and ask for edits', async () => {
-  const events: string[] = []
-  const modes: boolean[] = []
+test('steps that only re-read known files are told to edit, without losing any tools', async () => {
+  const hints: (string | undefined)[] = []
   const result = await runAgent({
     ...options,
-    contextTokens: 900_000,
-    activity: (s) => events.push(s),
-    async call(_input, writeOnly) {
-      modes.push(writeOnly)
-      if (!writeOnly) return step('continue', [read, { tool: 'search_files', query: 'Hello' }])
+    async call(input, { final }) {
+      assert.equal(final, false)
+      hints.push(JSON.parse(input).nextStep)
+      if (hints.length === 1) return step('continue', [read])
+      if (hints.length === 2) return step('continue', [{ tool: 'search_files', query: 'Hello' }])
       return step('finish', [edit], 'Updated the title.')
     },
   })
-  assert.deepEqual(modes, [false, false, true])
-  assert.ok(
-    events.includes('Every file Rally asked for is already in its context. Asking for edits only.'),
-  )
   assert.equal(result.kind, 'finish')
+  assert.deepEqual(hints.slice(0, 2), [undefined, undefined])
+  assert.match(hints[2]!, /already in this conversation. Make the edits now/)
 })
 
 test('a task keeps a working log: notes, tools, what they returned and checks', async () => {
@@ -2324,8 +2264,8 @@ test('a task keeps a working log: notes, tools, what they returned and checks', 
   assert.equal(result.kind, 'finish')
   assert.equal(steps[0].note, 'Reading the app first.')
   assert.deepEqual(steps[0].tools, ['read_file src/App.tsx'])
-  assert.match(JSON.stringify(steps[0].saw), /Hello, Rally/)
-  // Writes keep only their path: the files themselves are in context.
+  assert.match(JSON.stringify(steps[0].saw), /read_file/)
+  // Writes keep only their path and whether they changed anything.
   assert.deepEqual(steps[1].saw, [{ tool: 'edit_file', path: 'src/App.tsx', staged: true }])
   assert.match(steps.at(-1)!.check!, /compile passed/)
 })
@@ -2334,6 +2274,7 @@ test('earlier turns carry their logs, the conversation leads the request, and ov
   const { fitRequest } = await import('../../backend/src/agent/budget.ts')
   const log = [
     { note: 'Read the form', saw: [{ tool: 'read_file', path: 'a.ts', text: 'x'.repeat(30_000) }] },
+    ...Array.from({ length: 50 }, () => ({ note: 'n'.repeat(600) })),
   ]
   const turns = [
     { ...post, id: 'a', at: 1, steps: log },
@@ -2341,7 +2282,8 @@ test('earlier turns carry their logs, the conversation leads the request, and ov
   ]
   const memory = memoryContext({ ...post, id: 'next', at: 3 }, turns.slice().reverse())
   assert.equal(memory.recent.length, 2)
-  assert.deepEqual(memory.recent[0].steps, log)
+  assert.equal(memory.recent[0].steps?.length, log.length)
+  assert.doesNotMatch(JSON.stringify(memory), /xxxx/)
   let first = ''
   await runAgent({
     ...options,
@@ -2459,7 +2401,7 @@ test('a passing draft is reviewed against the request; gaps go back once and the
     review: true,
     context: { request: 'Change the title, add a subtitle and email me a weekly report' },
     activity: (s) => events.push(s),
-    async call(input, _w, _p, _b, stage) {
+    async call(input, { stage }) {
       inputs.push({ stage: stage?.type, input })
       return stage?.type === 'review' ? reviews.shift() : script.shift()
     },
@@ -2522,7 +2464,7 @@ test('a skipped edit keeps the rest of its batch, and the finish waits for the r
   assert.ok(!events.some((e) => e.startsWith('Batch discarded')))
   // The good edit from the mixed batch was kept, and the model was told to resend only the bad one.
   const third = JSON.parse(inputs[2])
-  assert.match(third.draftFiles[0].text, /Updated title/)
+  assert.deepEqual(third.staged, [app.path])
   assert.match(JSON.stringify(third.results), /Only this edit was skipped/)
   assert.equal(result.kind, 'finish')
   assert.match(result.changes![0].after!.text, /Updated title!/)
