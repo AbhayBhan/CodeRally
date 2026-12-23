@@ -1,10 +1,11 @@
-import { setTimeout as delay } from 'node:timers/promises'
+import timers from 'node:timers/promises'
 import { BudgetLimit } from './budget.ts'
 
 type Task = {
   signal: AbortSignal
   deadline: number
   activity: (text: string) => void
+  tokens?: number
 }
 
 // One queue per Azure deployment. Keep the slot through the entire stream,
@@ -13,15 +14,36 @@ export class ModelQueue {
   private busy = false
   private waiting = new Set<() => void>()
   private next = 0
+  private sent: { expires: number; tokens: number }[] = []
 
-  constructor(private gap: number) {}
+  constructor(
+    private gap: number,
+    readonly tokenBudget?: number,
+  ) {}
 
   cooldown(ms: number) {
     this.next = Math.max(this.next, Date.now() + ms)
   }
 
-  async run<T>({ signal, deadline, activity }: Task, request: () => Promise<T>): Promise<T> {
+  private quotaReady(tokens: number, now: number) {
+    if (!this.tokenBudget || !tokens) return now
+    this.sent = this.sent.filter((r) => r.expires > now)
+    let remaining = this.tokenBudget - this.sent.reduce((total, r) => total + r.tokens, 0)
+    if (remaining >= tokens) return now
+    for (const r of this.sent) {
+      remaining += r.tokens
+      if (remaining >= tokens) return r.expires
+    }
+    return now
+  }
+
+  async run<T>(
+    { signal, deadline, activity, tokens = 0 }: Task,
+    request: (markSent: () => void) => Promise<T>,
+  ): Promise<T> {
     signal.throwIfAborted()
+    if (this.tokenBudget && tokens > this.tokenBudget)
+      throw new BudgetLimit('Request exceeds the model’s per-minute token budget. Narrow the request.')
     if (this.busy) {
       activity('Waiting for the current model request to finish')
       await new Promise<void>((resolve, reject) => {
@@ -39,20 +61,34 @@ export class ModelQueue {
     }
     this.busy = true
     try {
-      signal.throwIfAborted()
-      const wait = this.next - Date.now()
-      if (wait > 0) {
+      for (;;) {
+        signal.throwIfAborted()
+        const now = Date.now()
+        const quota = this.quotaReady(tokens, now)
+        const ready = Math.max(this.next, quota)
+        const wait = ready - now
+        if (wait <= 0) break
         const seconds = Math.ceil(wait / 1000)
-        if (this.next >= deadline)
+        if (ready >= deadline)
           throw new BudgetLimit(
             'Model cooldown exceeds the remaining time. Retry in ' + seconds + ' seconds.',
           )
-        activity('Pausing before the next model request · ' + seconds + 's')
-        await delay(wait, undefined, { signal })
+        activity(
+          (quota > this.next
+            ? 'Waiting for model token capacity'
+            : 'Pausing before the next model request') +
+            ' · ' +
+            seconds +
+            's',
+        )
+        await timers.setTimeout(wait, undefined, { signal })
       }
       signal.throwIfAborted()
       try {
-        return await request()
+        return await request(() => {
+          // Keep the estimate for a full minute even if the stream uses less or fails.
+          if (this.tokenBudget && tokens) this.sent.push({ expires: Date.now() + 60_000, tokens })
+        })
       } finally {
         this.cooldown(this.gap)
       }

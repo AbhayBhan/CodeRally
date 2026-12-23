@@ -48,6 +48,26 @@ const schema = z
     AI_GLOBAL_TOKENS: count(5000000),
     AI_CONCURRENCY: count(3),
     AI_REQUEST_GAP_MS: z.coerce.number().int().min(0).max(60000).default(5000),
+    AI_MODEL_TPM: z
+      .string()
+      .default('')
+      .transform((value) =>
+        value
+          .split(',')
+          .map((entry) => entry.trim())
+          .filter(Boolean),
+      )
+      .pipe(z.array(z.string().regex(/^[\w.-]+=[1-9]\d*$/, 'Use deployment=tokens per minute')))
+      .transform(
+        (entries) =>
+          new Map(
+            entries.map((entry) => {
+              const [model, tokens] = entry.split('=')
+              return [model, Number(tokens)] as const
+            }),
+          ),
+      )
+      .refine((entries) => [...entries.values()].every(Number.isSafeInteger), 'Invalid model TPM'),
     // Tasks carry the project and the conversation in context, so they take more steps and tokens.
     AI_TASK_CALLS: count(40),
     AI_TASK_TOKENS: count(1500000),
@@ -116,6 +136,9 @@ export function contextWindow(model: string) {
   if (/gpt-5/i.test(model)) return 400_000
   if (/gpt-oss/i.test(model)) return 131_072
   return 128_000
+}
+export function modelTpm(model: string) {
+  return env.AI_MODEL_TPM.get(model) ?? (/^deepseek-v4-flash(?:$|-)/i.test(model) ? 20_000 : undefined)
 }
 export const models = [
   ...new Set([env.AZURE_OPENAI_DEPLOYMENT, ...env.AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS]),

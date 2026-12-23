@@ -1322,6 +1322,32 @@ test('rereading a file already changed in the draft reuses draftFiles instead of
   )
 })
 
+test('a staged file outside a compact prompt can still be read from the draft', async () => {
+  const path = 'src/helper.ts'
+  const inputs: string[] = []
+  const result = await runAgent({
+    ...workspaceOptions,
+    contextTokens: 12_000,
+    compactContext: true,
+    context: { request: 'Add a helper module' },
+    async call(input) {
+      inputs.push(input)
+      if (inputs.length === 1)
+        return step('continue', [
+          { tool: 'create_file', path, text: 'export const one = 1\n' + '// retained\n'.repeat(1000) },
+        ])
+      if (inputs.length === 2) return step('continue', [{ tool: 'read_file', path, start: 1, end: 1 }])
+      return step('finish', [])
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  const second = JSON.parse(inputs[1])
+  assert.ok(second.staged.includes(path))
+  assert.equal(second.draftFiles, undefined)
+  const observation = JSON.parse(inputs[2]).results.find((r: { path?: string }) => r.path === path)
+  assert.match(observation.result.text, /export const one = 1/)
+})
+
 test('write_file and create_file both create new paths and replace existing files only after a full read', () => {
   const draft = new Draft(
     [{ id: 'a', path: 'src/App.tsx', folder: false, text: 'export default 1\n' }],

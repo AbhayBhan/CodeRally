@@ -81,6 +81,8 @@ type Options = {
   chat?: boolean
   // Input tokens allowed per model call. Project files may use half of it.
   contextTokens?: number
+  // Low-TPM deployments keep room for draft files, tool output and instructions in each call.
+  compactContext?: boolean
   // Workspace projects only: the current published version of an npm package.
   resolvePackage?: (name: string) => Promise<string>
   // Workspace projects only: the app's current status, console output and browser errors.
@@ -114,7 +116,7 @@ export async function runAgent(o: Options): Promise<Result> {
   // request limit. Sorted by path, they form a stable prefix that providers can cache.
   const projectFiles: { path: string; text: string }[] = []
   if (o.contextTokens) {
-    let budget = Math.floor(o.contextTokens * 0.5)
+    let budget = Math.floor(o.contextTokens * (o.compactContext ? 0.3 : 0.5))
     const files = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
     files.sort(
       (a, b) =>
@@ -171,8 +173,11 @@ export async function runAgent(o: Options): Promise<Result> {
     }
   }
   let results: { tool: string; path?: string; [key: string]: unknown }[] = []
-  // What one task may keep of its own tool results: a quarter of the window, at least 26 KB.
-  const resultBytes = Math.max(26_000, Math.floor((o.contextTokens ?? 0) * 0.25) * 3)
+  // Keep a quarter of the input budget for tool results, with a 26 KB floor on larger models.
+  const resultBytes = Math.max(
+    o.compactContext ? 0 : 26_000,
+    Math.floor((o.contextTokens ?? 0) * 0.25) * 3,
+  )
   let plan = '',
     remaining = o.tools,
     attempts = 0,
@@ -192,11 +197,6 @@ export async function runAgent(o: Options): Promise<Result> {
   let packagesOnlyTurn: number | undefined
   // Steps whose tools only re-read what is already in context. Two of them end exploration.
   let idle = 0
-  const alreadyKnown = (path: string) =>
-    draft.changes.some((c) => c.after?.path === path) ||
-    projectFiles.some(
-      (f) => f.path === path && draft.sources.find((s) => s.path === path)?.text === f.text,
-    )
   // The latest review of the draft against the request, and the items it found not done.
   let reviews = 0,
     reviewed = -1,
@@ -441,7 +441,7 @@ export async function runAgent(o: Options): Promise<Result> {
   async function review() {
     reviews++
     o.activity('Reviewing the draft against the request')
-    let room = 40_000
+    let room = o.compactContext ? Math.floor((o.contextTokens ?? 0) * 1.5) : 40_000
     const changes = draft.changes.flatMap(({ before, after }): Record<string, unknown>[] => {
       const file = (after ?? before)!
       if (file.folder || lockfile.test(file.path) || room <= 0) return []
@@ -648,6 +648,28 @@ export async function runAgent(o: Options): Promise<Result> {
                 ' · ' +
                 stage.paths.join(', '),
         )
+      const changes = draft.changes
+      let draftFiles = changes.flatMap(({ after }) =>
+        after && !after.folder && !lockfile.test(after.path)
+          ? [{ path: after.path, text: after.text }]
+          : [],
+      )
+      if (o.compactContext) {
+        let budget = Math.floor((o.contextTokens ?? 0) * 0.3)
+        draftFiles.sort(
+          (a, b) =>
+            Number(focus.includes(b.path)) - Number(focus.includes(a.path)) ||
+            a.text.length - b.text.length,
+        )
+        const selected: typeof draftFiles = []
+        for (const file of draftFiles) {
+          const size = estimateTokens(JSON.stringify(file))
+          if (size > budget) continue
+          budget -= size
+          selected.push(file)
+        }
+        draftFiles = selected
+      }
       const input = JSON.stringify(
         stage?.type === 'repair'
           ? { paths: draft.paths, diagnostics, correction: groupError }
@@ -716,18 +738,16 @@ export async function runAgent(o: Options): Promise<Result> {
                         'A previous response exceeded the output limit. Its tools did not run. Use smaller batches of complete files and concise code. Only staged files have been accepted.',
                     }
                   : {}),
-                staged: draft.changes.map((c) => (c.after ?? c.before)!.path),
-                // Current text of files changed so far, so later steps never edit a stale version.
-                draftFiles: inContext(
-                  draft.changes.flatMap((c) =>
-                    c.after && !c.after.folder && !lockfile.test(c.after.path)
-                      ? [{ path: c.after.path, text: c.after.text }]
-                      : [],
-                  ),
-                ),
+                staged: changes.map((c) => (c.after ?? c.before)!.path),
+                draftFiles: inContext(draftFiles),
                 ...(completeContext
                   ? { sourceStatus: 'All current files are in results. No further inspection needed.' }
-                  : {}),
+                  : o.compactContext && !writeOnly && changes.length
+                    ? {
+                        sourceStatus:
+                          'Use read_file for the current text of staged files missing from draftFiles.',
+                      }
+                    : {}),
                 results,
                 diagnostics,
                 callsLeft,
@@ -902,8 +922,14 @@ export async function runAgent(o: Options): Promise<Result> {
       for (const t of tools) {
         o.guard()
         remaining--
+        const current = t.tool === 'read_file' ? draft.sources.find((f) => f.path === t.path) : undefined
+        const draftInContext =
+          current && !stage && draftFiles.some((f) => f.path === current.path && f.text === current.text)
+        const projectInContext =
+          current && projectFiles.some((f) => f.path === current.path && f.text === current.text)
         if (
-          !(t.tool === 'read_file' && alreadyKnown(t.path)) &&
+          !draftInContext &&
+          !projectInContext &&
           !['search_files', 'list_files', 'get_diff'].includes(t.tool)
         )
           fresh = true
@@ -916,13 +942,8 @@ export async function runAgent(o: Options): Promise<Result> {
           continue
         }
         if (t.tool === 'read_file') {
-          // Files changed in this draft are sent in full as draftFiles on every regular step, so
-          // any line range is already in context. They count as fully read.
-          if (
-            !stage &&
-            !lockfile.test(t.path) &&
-            draft.changes.some((c) => c.after && !c.after.folder && c.after.path === t.path)
-          ) {
+          // Use the inline copy only when it still matches the current draft.
+          if (draftInContext) {
             draft.know([t.path])
             remember({
               tool: t.tool,
@@ -934,13 +955,7 @@ export async function runAgent(o: Options): Promise<Result> {
           }
           // A whole unchanged file already in projectFiles is not sent again. A line range is: some
           // models read ranges before editing and loop when they only get a note.
-          const known = projectFiles.find((f) => f.path === t.path)
-          if (
-            known &&
-            t.start <= 1 &&
-            !t.end &&
-            draft.sources.find((f) => f.path === t.path)?.text === known.text
-          ) {
+          if (projectInContext && t.start <= 1 && !t.end) {
             remember({
               tool: t.tool,
               path: t.path,

@@ -35,7 +35,7 @@ export function fitRequest<T extends { body: unknown }>(
     const body = JSON.stringify(request.body)
     const prompt = estimateTokens(body) + 512
     const cost = prompt + output
-    if (cost <= available && prompt + output <= contextLimit) return { request, body, cost, prompt }
+    if (cost <= available && cost <= contextLimit) return { request, body, cost, prompt, input }
     // Bytes to remove, at three bytes per token, so long conversations shrink in one pass.
     let over = Math.max(cost - available, prompt + output - contextLimit) * 3
     const logged = (context.recent ?? []).filter((t: { steps?: unknown }) => t.steps)
