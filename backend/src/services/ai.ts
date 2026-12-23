@@ -32,7 +32,7 @@ import {
 } from '../agent/test-output.ts'
 import { contextWindow, env, models, modelTpm } from '../config.ts'
 import { transaction } from '../repository/database.ts'
-import { history, posts, usage } from '../repository/collections.ts'
+import { accounts, history, posts, usage } from '../repository/collections.ts'
 import type { Room } from './room.ts'
 
 type Request = Extract<Action, { type: 'send' }>
@@ -91,14 +91,19 @@ async function reserve(user: string, cost: number, first: boolean) {
   const day = new Date().toISOString().slice(0, 10)
   const keys = [day + ':' + user, day + ':global']
   await transaction(async (session) => {
+    const exempt = await accounts.findOne(
+      { id: user, aiAllowanceExempt: true },
+      { session, projection: { _id: 1 } },
+    )
     for (const [i, _id] of keys.entries()) {
       const row = await usage.findOneAndUpdate(
         { _id },
         { $inc: { requests: first ? 1 : 0, tokens: cost } },
         { session, upsert: true, returnDocument: 'after' },
       )
-      const cap = i ? env.AI_GLOBAL_TOKENS : env.AI_USER_TOKENS
       ensure(row, 'Could not reserve the AI allowance.')
+      if (!i && exempt) continue
+      const cap = i ? env.AI_GLOBAL_TOKENS : env.AI_USER_TOKENS
       if (!i && row.requests > env.AI_USER_REQUESTS)
         throw new BudgetLimit('Your daily AI request limit is reached. It resets at 00:00 UTC.', 429)
       if (row.tokens > cap) throw new TokenAllowance(Math.max(0, cap - (row.tokens - cost)), cost, !!i)

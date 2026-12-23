@@ -12,6 +12,8 @@ export type Account = User & {
   company?: string
   companyRole?: CompanyRole
   joined?: number
+  // Operator-managed. Exempt accounts still count toward shared usage.
+  aiAllowanceExempt?: boolean
 }
 export type Company = { name: string; owner: string; created: number }
 // Single-use company invitations, bound to an email address. Only the hash of the link is kept.
