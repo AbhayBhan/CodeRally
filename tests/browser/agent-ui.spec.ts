@@ -26,7 +26,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
       JSON.stringify({
         type: 'init',
         peer: 'alpha',
-        models: ['gpt-5.4-mini', 'gpt-oss-120b'],
+        models: ['gpt-5.4-mini', 'second-model'],
         project,
         docs: {},
         posts,
@@ -84,7 +84,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
   await expect(approval).toHaveValue('review')
   await expect(page.getByRole('button', { name: '0 editable' })).toBeVisible()
   await approval.selectOption('auto')
-  await page.getByLabel('AI model').selectOption('gpt-oss-120b')
+  await page.getByLabel('AI model').selectOption('second-model')
   await page.getByLabel('Send message').click()
   await expect(page.locator('article')).toHaveCount(2)
   expect(actions[0]).toMatchObject({ mode: 'plan', files: [] })
@@ -92,7 +92,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
     mode: 'auto',
     files: [],
     reference: posts[0].id,
-    model: 'gpt-oss-120b',
+    model: 'second-model',
   })
   await input.fill('/remember Use sentence case')
   await page.getByLabel('Send message').click()
@@ -103,6 +103,25 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
   await mode.selectOption('comment')
   await expect(approval).toHaveCount(0)
   await expect(page.getByLabel('AI model')).toHaveCount(0)
+  // An edit request that ended in an answer never reads as finished work.
+  await expect(page.getByText('No files changed')).toBeVisible()
+  // A long step says what it is doing and for how long.
+  const running: Post = { ...posts[1], status: 'running', reply: '', activity: ['Plan · Add a hero'] }
+  const status = page.locator('.progress')
+  const progress = (value?: Post['progress']) =>
+    socket.send(JSON.stringify({ type: 'progress', id: running.id, progress: value }))
+  socket!.send(JSON.stringify({ type: 'post', post: running }))
+  await expect(status).toHaveText('Working')
+  progress({ phase: 'thinking' })
+  await expect(status).toHaveText(/^Thinking[2-9]s$/)
+  progress({ phase: 'writing', path: 'src/components/Hero.tsx' })
+  await expect(status).toHaveText('Writing src/components/Hero.tsx')
+  if (process.env.E2E_SHOT) await page.screenshot({ path: process.env.E2E_SHOT })
+  progress()
+  await expect(status).toHaveText('Working')
+  running.activity.push('Checking a private copy · npm run typecheck')
+  socket!.send(JSON.stringify({ type: 'post', post: running }))
+  await expect(status).toHaveText('Checking the draft')
   const file = { ...project.items[0], text: 'original' }
   const partial: Post = {
     ...posts[1],
@@ -115,6 +134,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
   }
   socket!.send(JSON.stringify({ type: 'post', post: partial }))
   await expect(page.getByText('Partial · Review')).toBeVisible()
+  await expect(status).toHaveCount(0)
   await expect(page.getByText('5 requests (incl. 1 retry)', { exact: false })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Review 1 file change' })).toBeVisible()
 

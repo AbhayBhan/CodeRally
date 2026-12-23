@@ -14,9 +14,13 @@ export function compact(n: number) {
   return String(n)
 }
 
+// 42 → 42s, 75 → 1m 15s, for how long a step has been running.
+export function duration(seconds: number) {
+  return seconds < 60 ? seconds + 's' : Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's'
+}
+
 // Display names for the known model deployments.
 export function modelLabel(model: string) {
   if (model.toLowerCase() === 'gpt-5.4-mini') return 'GPT-5.4 mini'
-  if (model.toLowerCase() === 'gpt-oss-120b') return 'GPT-OSS 120B'
   return model
 }

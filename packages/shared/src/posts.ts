@@ -1,6 +1,9 @@
 import type { User } from './accounts.ts'
 import type { Change } from './project.ts'
 
+// What the model is doing in the current step of a running task.
+export type Progress = { phase: 'thinking' | 'writing'; path?: string }
+
 // A message in a conversation: a request to Rally, its reply and its result, or a comment.
 export type Post = {
   id: string
@@ -51,6 +54,8 @@ export type Post = {
   selection?: string
   errors?: string
   activity: string[]
+  // Set only while a model call runs. Never stored.
+  progress?: Progress
   changes?: Change[]
   reviewer?: User
   revision: number

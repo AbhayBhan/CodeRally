@@ -3,7 +3,7 @@ import { limit } from './limits.ts'
 import { id, name, path } from './validation.ts'
 import { role } from './accounts.ts'
 import type { Change, History, Project, Runtime } from './project.ts'
-import type { Post } from './posts.ts'
+import type { Post, Progress } from './posts.ts'
 
 // Messages between the browser and the server: live events and project actions.
 const short = z.string().max(6000)
@@ -40,6 +40,7 @@ export type ServerEvent =
   | { type: 'ack'; nonce: string }
   | { type: 'post'; post: Post }
   | { type: 'delta'; id: string; delta: string }
+  | { type: 'progress'; id: string; progress?: Progress }
   | { type: 'runtime'; runtime: Runtime }
   | { type: 'error'; message: string; nonce?: string }
 

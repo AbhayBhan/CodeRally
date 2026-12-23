@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { agentRequest, keepOutput, readAzureStream } from '../agent/azure.ts'
+import { agentRequest, keepOutput, readAzureStream, responsesUrl } from '../agent/azure.ts'
 import {
   ensure,
   isWorkspaceProject,
@@ -10,11 +10,12 @@ import {
   type Source,
   type User,
   type Post,
+  type Progress,
 } from '@rally/shared'
 import { continueOnly, digest, memoryContext, workSummary, type TaskContext } from '../agent/memory.ts'
 import { runAgent } from '../agent/orchestrator.ts'
 import { instructions } from '../agent/instructions.ts'
-import { BudgetLimit, contextParts, fitRequest } from '../agent/budget.ts'
+import { BadReply, BudgetLimit, contextParts, fitRequest, logFault } from '../agent/budget.ts'
 import { ModelQueue } from '../agent/model-queue.ts'
 import { stageInstructions } from '../agent/build-plan.ts'
 import { applyChecked } from '../agent/apply.ts'
@@ -111,49 +112,41 @@ async function reserve(user: string, cost: number, first: boolean) {
 }
 // Conversations being named now, so two quick first messages name it once.
 const naming = new Set<string>()
-// Name a new conversation from its first message with GPT-OSS, a small internal call counted in
-// the person's usage. Without that deployment, or if the call fails, use the message's first words.
+// Name a new conversation from its first message with a small internal call counted in the person's
+// usage. If the call fails, use the message's first words.
 async function nameThread(r: Room, thread: string, prompt: string, user: User) {
   if (naming.has(thread)) return
   naming.add(thread)
   try {
     let title = fallbackTitle(prompt)
-    const model = models.find((m) => /^gpt-oss/i.test(m))
-    if (model && !env.AI_PAUSED)
+    if (!env.AI_PAUSED)
       try {
         const settle = await reserve(user.id, 1200, false)
         let used = 0
         try {
-          const res = await fetch(
-            env.AZURE_OPENAI_ENDPOINT.replace(/\/+$/, '').replace(/\/openai\/v1$/, '') +
-              '/openai/v1/chat/completions',
-            {
-              method: 'POST',
-              redirect: 'error',
-              signal: AbortSignal.timeout(20000),
-              headers: { 'api-key': env.AZURE_OPENAI_KEY, 'content-type': 'application/json' },
-              body: JSON.stringify({
-                model,
-                reasoning_effort: 'low',
-                // Room for its brief reasoning before the title.
-                max_completion_tokens: 600,
-                messages: [
-                  {
-                    role: 'system',
-                    content:
-                      'Name a conversation from its first message. Reply with only a title of 2 to 6 words in the message language, without quotes or a final full stop.',
-                  },
-                  { role: 'user', content: prompt.slice(0, 2000) },
-                ],
-              }),
-            },
-          )
+          const res = await fetch(responsesUrl(env.AZURE_OPENAI_ENDPOINT), {
+            method: 'POST',
+            redirect: 'error',
+            signal: AbortSignal.timeout(20000),
+            headers: { 'api-key': env.AZURE_OPENAI_KEY, 'content-type': 'application/json' },
+            body: JSON.stringify({
+              model: models[0],
+              store: false,
+              max_output_tokens: 200,
+              instructions:
+                'Name a conversation from its first message. Reply with only a title of 2 to 6 words in the message language, without quotes or a final full stop.',
+              input: prompt.slice(0, 2000),
+            }),
+          })
           const body = (await res.json()) as {
-            choices?: { message?: { content?: string } }[]
+            output?: { type: string; content?: { type: string; text?: string }[] }[]
             usage?: { total_tokens?: number }
           }
           used = body.usage?.total_tokens ?? 0
-          const named = cleanTitle(body.choices?.[0]?.message?.content ?? '')
+          const text = body.output
+            ?.flatMap((item) => item.content ?? [])
+            .find((part) => part.type === 'output_text')?.text
+          const named = cleanTitle(text ?? '')
           if (named) title = named
           else
             console.warn(
@@ -371,6 +364,12 @@ async function execute(
     post.activity.push(text)
     r.broadcast({ type: 'post', post })
   }
+  // What the model is doing right now, so a long step does not look stuck.
+  function progress(now?: Progress) {
+    if (now) post.progress = now
+    else delete post.progress
+    r.broadcast({ type: 'progress', id: post.id, progress: now })
+  }
   const workspace = isWorkspaceProject(r.data.items)
   const files = (sources: Source[]) =>
     sources.filter((f) => !f.folder).map(({ path, text }) => ({ path, text }))
@@ -491,6 +490,7 @@ async function execute(
       // The stored errors apply only when the draft came back unchanged by others.
       resumeErrors: continued && !request.resume?.reset ? continued.errors : undefined,
       timedOut: () => signal.aborted && !abort.signal.aborted,
+      cancelled: () => abort.signal.aborted,
       contextTokens: contextLimit,
       plan,
       chat: post.mode === 'chat',
@@ -571,6 +571,12 @@ async function execute(
               // An interrupted request may have already reached the provider.
               submitted = true
               const { request: req, body } = fitted
+              progress({ phase: 'thinking' })
+              // Drop text streamed by an earlier step or a reply that broke off, so it never repeats.
+              if (post.reply) {
+                post.reply = ''
+                r.broadcast({ type: 'post', post })
+              }
               const response = await fetch(req.url, {
                 method: 'POST',
                 redirect: 'error',
@@ -596,6 +602,7 @@ async function execute(
                       ' seconds.',
                   )
                 rateLimitRetries++
+                progress()
                 activity(
                   'Model rate limited' +
                     (perMinute(model) ? ' · ' + perMinute(model) : '') +
@@ -606,17 +613,22 @@ async function execute(
                 )
                 return
               }
+              if (response.status >= 500) {
+                queue.cooldown(5000)
+                throw new BadReply('the model service had an error')
+              }
               ensure(response.ok && response.body, 'The model is unavailable. Try again later.')
               const result = await readAzureStream(
                 response.body,
-                req.chat,
                 {
                   text(delta) {
                     guard()
                     post.reply += delta
                     r.broadcast({ type: 'delta', id: post.id, delta })
                   },
-                  editing() {},
+                  writing(path) {
+                    if (post.progress?.path !== path) progress({ phase: 'writing', path })
+                  },
                   usage(u) {
                     actual = u.total
                     inputTokens = u.input
@@ -626,18 +638,22 @@ async function execute(
                     returned = items
                   },
                 },
-                true,
                 req.structured,
               )
-              ensure(result, 'Missing agent response.')
               return result
             })
             if (raw === undefined) continue
-            const step = JSON.parse(raw)
+            let step: unknown
+            try {
+              step = JSON.parse(raw)
+            } catch {
+              throw new BadReply('it was not valid JSON')
+            }
             if (returned && step && typeof step === 'object') keepOutput(step, returned)
             return step
           }
         } finally {
+          progress()
           const { cost, prompt, input: fittedInput, turns: fittedTurns } = fitted
           post.tokens = (post.tokens ?? 0) + (actual ?? (submitted ? cost : 0))
           // Record the largest request: how much of the context window this task used.
@@ -714,6 +730,7 @@ async function execute(
     }
   } catch (e) {
     const cancelled = abort.signal.aborted
+    if (!signal.aborted && !(e instanceof Problem)) logFault(e)
     post.activity.push(
       cancelled
         ? 'Request cancelled'
@@ -727,7 +744,10 @@ async function execute(
       await r.run(() =>
         r.put({
           ...post,
-          reply: !signal.aborted && e instanceof BudgetLimit ? e.message : 'No changes were applied.',
+          reply:
+            !signal.aborted && e instanceof BudgetLimit
+              ? e.message
+              : (e instanceof BadReply ? e.message + ' ' : '') + 'No changes were applied.',
           status: cancelled ? 'cancelled' : 'failed',
         }),
       )

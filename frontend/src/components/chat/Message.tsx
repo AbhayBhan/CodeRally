@@ -5,6 +5,7 @@ import { Sparkles, Square, GitCompareArrows, Play } from 'lucide-react'
 import type { Post } from '@rally/shared'
 import { Avatar } from '../ui/Avatar'
 import { Icon } from '../ui/Icon'
+import { Progress } from './Progress'
 import { when, compact, modelLabel } from '../../utils/format'
 import { type Live } from '../../services/live'
 import type { Inspect } from '../workspace/Review'
@@ -127,8 +128,8 @@ export function Message({
             >
               {post.reply}
             </Markdown>
-            {running && <span className="pulse" />}
           </div>
+          {running && <Progress post={post} />}
           {write && (post.plan || post.status === 'waiting') && (
             <button className="change" onClick={follow}>
               {post.plan ? 'Implement plan' : 'Answer question'}

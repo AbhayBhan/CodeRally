@@ -10,7 +10,15 @@ import {
 import { brokenReply } from './replies.ts'
 import { Draft, stepSchema, type Tool } from './tools.ts'
 import { fingerprint, type Check } from './compile.ts'
-import { BudgetLimit, OutputLimit, estimateTokens, trimResults, type Turn } from './budget.ts'
+import {
+  BadReply,
+  BudgetLimit,
+  OutputLimit,
+  estimateTokens,
+  logFault,
+  trimResults,
+  type Turn,
+} from './budget.ts'
 import { Deprecated } from './packages.ts'
 import { focusPaths, type TaskContext } from './memory.ts'
 import {
@@ -104,6 +112,8 @@ type Options = {
   resumeErrors?: string
   // True when the task passed its deadline, unlike a user cancellation.
   timedOut?: () => boolean
+  // True when the user stopped the task. Nothing is kept then.
+  cancelled?: () => boolean
   // Filled with this task's working log: each step's note, tools, what they returned and checks.
   steps?: Step[]
   // Review a passing draft against the request before offering it, and report the verdict.
@@ -211,6 +221,11 @@ export async function runAgent(o: Options): Promise<Result> {
   let unfinished = 0
   // Consecutive responses cut off at the output limit. Each retry asks for a smaller batch.
   let overflows = 0
+  // Consecutive replies that could not be used, and what was wrong with the last one.
+  let unusable = 0
+  let replyProblem: string | undefined
+  // Consecutive steps that only read or searched.
+  let looks = 0
   let progressNote = ''
   const notes: string[] = []
   // The model's note on a finish with edits: what changed and what it left out.
@@ -468,7 +483,7 @@ export async function runAgent(o: Options): Promise<Result> {
       return parsed.success && parsed.data.items.length ? parsed.data.items : undefined
     } catch (e) {
       // A review is a safeguard; running out of budget for it never fails the task.
-      if (e instanceof BudgetLimit || e instanceof OutputLimit) return undefined
+      if (e instanceof BudgetLimit || e instanceof OutputLimit || e instanceof BadReply) return undefined
       throw e
     }
   }
@@ -543,6 +558,16 @@ export async function runAgent(o: Options): Promise<Result> {
       soFar: notes.length ? notes.slice(-12) : undefined,
     }
   }
+  // Ask again after a reply that could not be used, at most twice in a row. Nothing in it ran, so
+  // the draft and the results it was answering stay as they were.
+  function askAgain(detail: string, callsLeft: number) {
+    record({ note: 'Unusable reply: ' + detail })
+    if (unusable >= 2 || callsLeft === 1) return false
+    unusable++
+    replyProblem = `Your last reply could not be used: ${detail}. Nothing in it ran. Send one valid step now.`
+    o.activity('The reply could not be used. Asking again.')
+    return true
+  }
   // Ask once for the edits after a step that ended the task without changing any file.
   function askForEdits() {
     askedForEdits = true
@@ -577,11 +602,16 @@ export async function runAgent(o: Options): Promise<Result> {
         : idle >= 2
           ? 'Every file you asked for is already in this conversation. ' +
             (o.plan ? 'Deliver the plan now.' : 'Make the edits now.')
-          : undefined,
+          : looks >= 5 && !o.plan
+            ? 'Your last ' +
+              looks +
+              ' steps only read or searched. If you have what you need, act now: make the edit, answer the question, or return finish if the staged work is complete.'
+            : undefined,
       batchTargetTokens: overflows || largeBuild ? target : undefined,
       outputCorrection: overflows
         ? 'Your last response exceeded the output limit and was discarded. None of its tools ran. Send fewer files in this step and the rest in later steps.'
         : undefined,
+      replyProblem,
       staged: draft.changes.map((c) => (c.after ?? c.before)!.path),
       diagnostics: diagnostics?.length ? diagnostics : undefined,
       callsLeft,
@@ -655,7 +685,7 @@ export async function runAgent(o: Options): Promise<Result> {
       }
       const input = JSON.stringify(
         stage?.type === 'repair'
-          ? { paths: draft.paths, diagnostics, correction: groupError }
+          ? { paths: draft.paths, diagnostics, correction: groupError ?? replyProblem }
           : stage
             ? {
                 request: brief,
@@ -667,7 +697,7 @@ export async function runAgent(o: Options): Promise<Result> {
                     }
                   : build!.context(draft.sources)),
                 batchTargetTokens: target,
-                correction: groupError,
+                correction: groupError ?? replyProblem,
                 callsLeft,
               }
             : { ...(turns.length ? {} : opening()), ...update(callsLeft, target, diagnostics) },
@@ -685,6 +715,11 @@ export async function runAgent(o: Options): Promise<Result> {
             o.activity('Model output limit reached. Retrying with a smaller batch.')
             continue
           }
+          if (draft.changes.length) return await proposal(error.message)
+        }
+        if (error instanceof BadReply) {
+          o.guard()
+          if (askAgain(error.detail, callsLeft)) continue
           if (draft.changes.length) return await proposal(error.message)
         }
         if (error instanceof BudgetLimit && draft.changes.length) return await proposal(error.message)
@@ -711,6 +746,8 @@ export async function runAgent(o: Options): Promise<Result> {
                   .slice(0, 650),
             )
             groupError = undefined
+            unusable = 0
+            replyProblem = undefined
             continue
           }
           const tools =
@@ -749,7 +786,18 @@ export async function runAgent(o: Options): Promise<Result> {
           stopReason: 'The model did not return a final planning step.',
           reply: 'Rally stopped after inspecting the project. The plan is still pending.',
         }
-      ensure(parsed.success, 'Invalid model action for this mode. No changes applied.')
+      if (!parsed.success) {
+        // Name the fields, never their values.
+        const [issue] = parsed.error.issues
+        const problem = new BadReply(
+          'it was not a valid step (' + (issue.path.join('.') || 'step') + ': ' + issue.code + ')',
+        )
+        if (askAgain(problem.detail, callsLeft)) continue
+        if (draft.changes.length) return await proposal(problem.message)
+        throw problem
+      }
+      unusable = 0
+      replyProblem = undefined
       if (!stage) turns = [...turns, { input, step: response as object }]
       results = []
       omitted = 0
@@ -1003,6 +1051,7 @@ export async function runAgent(o: Options): Promise<Result> {
       if (kind === 'finish' && skippedEdit) kind = 'continue'
       if (fresh) idle = 0
       else if (tools.length) idle++
+      looks = inspection ? looks + 1 : 0
       if (build && stage?.type === 'files') {
         if (!failed) {
           build.index++
@@ -1098,11 +1147,19 @@ export async function runAgent(o: Options): Promise<Result> {
     }
     return await proposal('Agent call limit reached.')
   } catch (e) {
-    // Keep the draft when the task stops on a limit, a failed repair or its deadline, so the user
-    // can continue from it. A cancellation or a read-only task keeps nothing.
+    // Keep the draft whenever a task stops early, so the user can continue from it. A cancellation
+    // or a read-only task keeps nothing.
     const timedOut = !!o.timedOut?.()
-    if (!o.plan && draft.changes.length && (e instanceof Problem || timedOut))
-      return stopped(timedOut ? 'The task reached its time limit.' : (e as Error).message)
+    if (!o.plan && draft.changes.length && !o.cancelled?.()) {
+      if (!timedOut && !(e instanceof Problem)) logFault(e)
+      return stopped(
+        timedOut
+          ? 'The task reached its time limit.'
+          : e instanceof Problem
+            ? e.message
+            : 'Rally hit an unexpected error.',
+      )
+    }
     throw e
   }
 }

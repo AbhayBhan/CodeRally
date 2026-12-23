@@ -47,7 +47,8 @@ export class ModelQueue {
           throw new BudgetLimit(
             'Model cooldown exceeds the remaining time. Retry in ' + seconds + ' seconds.',
           )
-        activity('Pausing before the next model request · ' + seconds + 's')
+        // The short gap between steps is not worth a line in the activity list.
+        if (wait > 1000) activity('Pausing before the next model request · ' + seconds + 's')
         await timers.setTimeout(wait, undefined, { signal })
       }
       signal.throwIfAborted()

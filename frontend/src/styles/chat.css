@@ -99,6 +99,24 @@ summary {
 .warning {
   color: var(--error);
 }
+.progress {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--purple);
+}
+.progress [role='status'] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.progress small {
+  flex: none;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
 .markdown {
   line-height: 1.68;
 }

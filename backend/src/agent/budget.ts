@@ -10,6 +10,20 @@ export class OutputLimit extends Problem {
   }
 }
 
+// A reply that cannot be used, such as one cut off or not a valid step. Nothing in it ran.
+export class BadReply extends Problem {
+  constructor(public detail: string) {
+    super("The model's replies could not be used.")
+  }
+}
+
+// Log an unexpected error by its type and place in the code. Its message can quote project text.
+export function logFault(e: unknown) {
+  const error = e instanceof Error ? e : undefined
+  const at = error?.stack?.split('\n').find((line) => /^\s+at /.test(line))
+  console.warn(JSON.stringify({ event: 'ai_error', name: error?.name, at: at?.trim() }))
+}
+
 // Keep the newest observation and prefer dropping unrelated results first.
 export function trimResults(results: { path?: string }[], focus: string[] = []) {
   const index = results.findIndex(

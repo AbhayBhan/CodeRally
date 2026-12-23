@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inverse, reconcile, type Post, type Source, type Change } from '@rally/shared'
 import { runAgent } from '../../backend/src/agent/orchestrator.ts'
+import { BadReply } from '../../backend/src/agent/budget.ts'
 import { applyChecked } from '../../backend/src/agent/apply.ts'
 import { fingerprint } from '../../backend/src/agent/compile.ts'
 import { materialize } from '../../backend/src/agent/tree.ts'
@@ -99,7 +100,7 @@ test('plan mode enforces read-only requests, clarification and plan completion',
   for (const tool of [edit, { tool: 'compile' }, { tool: 'create_file', path: 'new.ts', text: '' }]) {
     await assert.rejects(
       runAgent({ ...options, plan: true, call: async () => step('continue', [tool]) }),
-      /Invalid model action/,
+      /could not be used/,
     )
   }
   for (const kind of ['ask', 'plan']) {
@@ -473,7 +474,7 @@ test('a planning retry still has only read access and may finish with a plan', a
   const bad = [step('continue', []), step('continue', [edit])]
   await assert.rejects(
     runAgent({ ...options, plan: true, call: async () => bad.shift() }),
-    /Invalid model action/,
+    /could not be used/,
   )
 })
 
@@ -714,6 +715,7 @@ test('budget recovery excludes broken drafts, cancelled requests and rolled-back
     let calls = 0
     const result = runAgent({
       ...options,
+      cancelled: () => !(failure instanceof BudgetLimit),
       call: async () => {
         if (!calls++) return first
         throw failure
@@ -1821,7 +1823,7 @@ test('a long task on a small context window condenses before a request stops fit
   const { fitRequest } = await import('../../backend/src/agent/budget.ts')
   const { agentRequest } = await import('../../backend/src/agent/azure.ts')
   const { instructions } = await import('../../backend/src/agent/instructions.ts')
-  // GPT-OSS 120B: a 131k window that also has to hold the project files and a 32k reply.
+  // A 131k window that also has to hold the project files and a 32k reply.
   const window = Math.floor(131_072 * 0.95)
   const output = 32_000
   const library = { ...app, id: 'lib', path: 'src/library.ts', text: '// shared code\n'.repeat(11_000) }
@@ -1842,7 +1844,7 @@ test('a long task on a small context window condenses before a request stops fit
         (value, past) =>
           agentRequest(
             'https://example.test',
-            'gpt-oss-120b',
+            'small-model',
             instructions(false, final),
             value,
             output,
@@ -2096,6 +2098,7 @@ test('a task that reaches its deadline keeps its draft, a cancelled one does not
     const run = runAgent({
       ...options,
       timedOut: () => timedOut,
+      cancelled: () => !timedOut,
       call: async () => {
         if (!calls++) return step('continue', [read, edit])
         throw new DOMException('The operation was aborted.', timedOut ? 'TimeoutError' : 'AbortError')
@@ -2494,4 +2497,86 @@ test('git diff in the private copy answers from the draft instead of failing', a
   })
   assert.equal(ran, 0)
   assert.equal(result.kind, 'finish')
+})
+
+test('an unusable reply is asked again with the same results, and the task still finishes', async () => {
+  const inputs: Record<string, any>[] = []
+  const events: string[] = []
+  const steps: { note?: string }[] = []
+  const script = [
+    () => step('continue', [read]),
+    () => ({ kind: 'continue', tools: [{ tool: 'no_such_tool' }] }),
+    () => {
+      throw new BadReply('it was not valid JSON')
+    },
+    () => step('finish', [edit], 'Updated the title.'),
+  ]
+  const result = await runAgent({
+    ...options,
+    steps,
+    activity: (text) => events.push(text),
+    call: async (input) => {
+      inputs.push(JSON.parse(input))
+      return script.shift()!()
+    },
+  })
+  assert.equal(result.changes?.length, 1)
+  assert.equal(events.filter((e) => /Asking again/.test(e)).length, 2)
+  assert.equal(inputs[1].replyProblem, undefined)
+  assert.match(inputs[2].replyProblem, /not a valid step/)
+  assert.match(inputs[3].replyProblem, /not valid JSON/)
+  // The file it read is still in the request it answers.
+  assert.deepEqual(inputs[2].results, inputs[1].results)
+  assert.deepEqual(inputs[3].results, inputs[1].results)
+  assert.equal(steps.filter((s) => s.note?.startsWith('Unusable reply')).length, 2)
+})
+
+test('repeated unusable replies and unexpected errors keep the draft unless the user cancelled', async () => {
+  const run = (failure: () => unknown, cancelled = false) => {
+    let calls = 0
+    const result = runAgent({
+      ...options,
+      cancelled: () => cancelled,
+      call: async () => (calls++ ? failure() : step('continue', [edit])),
+    })
+    return { result, calls: () => calls }
+  }
+  const unusable = run(() => ({ kind: 'nonsense' }))
+  assert.equal((await unusable.result).changes?.length, 1)
+  assert.equal(unusable.calls(), 4)
+  const crash = () => {
+    throw new TypeError('private project text')
+  }
+  const crashed = await run(crash).result
+  assert.equal(crashed.changes?.length, 1)
+  assert.doesNotMatch(JSON.stringify(crashed), /private project text/)
+  await assert.rejects(run(crash, true).result, TypeError)
+})
+
+test('rereading a file the task already changed brings a reminder to act, until the next edit', async () => {
+  const reminders: (string | undefined)[] = []
+  let calls = 0
+  await runAgent({
+    ...options,
+    calls: 12,
+    call: async (input) => {
+      reminders.push(JSON.parse(input).nextStep)
+      calls++
+      if (calls === 1) return step('continue', [edit])
+      // Different searches and ranges, so no step repeats an earlier one.
+      if (calls <= 7)
+        return step('continue', [
+          calls % 2
+            ? { ...read, start: 1, end: calls }
+            : { tool: 'search_files', query: 'title' + calls },
+        ])
+      if (calls === 8)
+        return step('continue', [{ ...edit, match: 'Updated title', text: 'Second title' }])
+      return step('finish', [], 'Updated the title.')
+    },
+  })
+  assert.equal(calls, 9)
+  assert.deepEqual(reminders.slice(0, 6), Array(6).fill(undefined))
+  assert.match(reminders[6]!, /only read or searched.*answer the question/)
+  assert.equal(reminders[8], undefined)
 })

@@ -270,6 +270,11 @@ export class Live {
           posts: this.state.posts.map((p) => (p.id === e.id ? { ...p, reply: p.reply + e.delta } : p)),
         })
         break
+      case 'progress':
+        this.patch({
+          posts: this.state.posts.map((p) => (p.id === e.id ? { ...p, progress: e.progress } : p)),
+        })
+        break
       case 'error': {
         const pending = this.queue.find((q) => q.nonce === e.nonce)
         if (pending) this.recover(pending.file)

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { BadReply } from '../../backend/src/agent/budget.ts'
 import {
   agentRequest,
-  azureRequest,
   keepOutput,
   readAzureStream,
+  responsesUrl,
 } from '../../backend/src/agent/azure.ts'
 
 function stream(events: unknown[]) {
@@ -13,13 +14,10 @@ function stream(events: unknown[]) {
   ).body!
 }
 function capture() {
-  const result = { text: '', edits: 0, tokens: 0 }
+  const result = { text: '', tokens: 0 }
   const callbacks = {
     text: (s: string) => {
       result.text += s
-    },
-    editing: () => {
-      result.edits++
     },
     usage: (u: { total: number }) => {
       result.tokens = u.total
@@ -27,151 +25,100 @@ function capture() {
   }
   return { result, callbacks }
 }
-test('Azure endpoint may already include /openai/v1', () => {
-  const base = 'https://example.openai.azure.com'
-  for (const suffix of ['', '/', '/openai/v1', '/openai/v1/']) {
-    const chat = azureRequest(base + suffix, 'gpt-oss-120b', 'instructions', 'input', 500)
-    assert.equal(chat.url, base + '/openai/v1/chat/completions')
-    assert.equal(chat.body.model, 'gpt-oss-120b')
-    assert.ok('response_format' in chat.body)
-    assert.equal(chat.body.response_format.type, 'json_schema')
-    assert.deepEqual(chat.body.response_format.json_schema.schema.required, ['kind', 'files', 'reply'])
-    assert.equal(
-      azureRequest(base + suffix, 'other', 'instructions', 'input', 500).url,
-      base + '/openai/v1/responses',
-    )
-  }
-})
-test('GPT-5.4 mini uses streaming Responses with the project edit tool', () => {
-  const request = azureRequest(
-    'https://example.openai.azure.com/openai/v1/',
-    'gpt-5.4-mini',
-    'instructions',
-    'input',
-    1000,
-  )
-  assert.equal(request.url, 'https://example.openai.azure.com/openai/v1/responses')
-  assert.equal(request.body.model, 'gpt-5.4-mini')
-  assert.equal(request.chat, false)
-  assert.ok('tools' in request.body)
-  assert.equal(request.body.stream, true)
-  assert.equal(request.body.store, false)
-  assert.equal(request.body.tools[0].name, 'propose')
-  assert.equal(request.body.tools[0].strict, true)
-  assert.equal(request.body.parallel_tool_calls, false)
-})
-test('edit text and file contents stay out of chat', async () => {
-  const { result, callbacks } = capture()
-  const reply = 'Already applied and verified unrelated changes'
-  const files = [{ path: 'src/App.tsx', text: 'replacement text' }]
-  const pieces = Array.from(JSON.stringify({ kind: 'edit', files, reply })).map((content) => ({
-    choices: [{ delta: { content } }],
-  }))
-  const body = stream([
-    { choices: [{ delta: { reasoning_content: 'hidden' } }] },
-    ...pieces,
-    { choices: [{ delta: {}, finish_reason: 'stop' }] },
-    { choices: [], usage: { total_tokens: 99 } },
-  ])
-  const raw = await readAzureStream(body, true, callbacks)
-  assert.deepEqual(result, { text: '', edits: 1, tokens: 99 })
-  assert.deepEqual(JSON.parse(raw!), { files })
-})
-test('truncated Azure replies cannot produce edits', async () => {
-  const { callbacks } = capture()
-  const body = stream([
-    { choices: [{ delta: { content: '{"reply":"No","files":[]}' }, finish_reason: 'length' }] },
-  ])
-  await assert.rejects(readAzureStream(body, true, callbacks), /output limit/)
-  await assert.rejects(readAzureStream(stream([]), true, callbacks), /interrupted/)
-})
-test('Responses streaming still accepts a completed proposal', async () => {
-  const { result, callbacks } = capture()
-  const raw = '{"files":[]}'
-  const body = stream([
-    { type: 'response.output_text.delta', delta: 'Hi' },
+// A step as the Responses API streams it, in pieces of the given size.
+function stepStream(raw: string, size = raw.length, total = 73) {
+  return stream([
+    ...raw
+      .match(new RegExp(`[^]{1,${size}}`, 'g'))!
+      .map((delta) => ({ type: 'response.function_call_arguments.delta', delta })),
     {
       type: 'response.output_item.done',
-      item: { type: 'function_call', name: 'propose', arguments: raw },
+      item: { type: 'function_call', name: 'rally_step', arguments: raw },
     },
-    { type: 'response.completed', response: { usage: { total_tokens: 54 } } },
-  ])
-  assert.equal(await readAzureStream(body, false, callbacks), raw)
-  assert.deepEqual(result, { text: 'Hi', edits: 0, tokens: 54 })
-})
-
-function chatStream(value: unknown) {
-  return stream([
-    ...Array.from(JSON.stringify(value)).map((content) => ({ choices: [{ delta: { content } }] })),
-    { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    { type: 'response.completed', response: { usage: { total_tokens: total } } },
   ])
 }
-test('ordinary Markdown answers survive split escapes without an edit', async () => {
-  const { result, callbacks } = capture()
-  const reply = 'Try "headline"\nKeep the UI 🌿 and `styles`.'
-  assert.equal(
-    await readAzureStream(chatStream({ kind: 'answer', files: [], reply }), true, callbacks),
-    undefined,
-  )
-  assert.deepEqual(result, { text: reply, edits: 0, tokens: 0 })
-})
-test('misplaced patches, whitespace floods and empty edits cannot produce a successful result', async () => {
-  const files = [{ path: 'src/style.css', text: 'body{}' }]
-  const block = '```json\n' + JSON.stringify({ files }) + '\n```'
-  for (const value of [
-    { kind: 'edit', files, reply: block },
-    { kind: 'answer', files: [], reply: 'Here\n' + block + block },
-    { kind: 'answer', files: [], reply: 'Here' + '\u202f'.repeat(100) },
-    { kind: 'edit', files: [], reply: 'Done' },
-    { kind: 'answer', files, reply: 'Done' },
-  ]) {
-    const { result, callbacks } = capture()
-    await assert.rejects(readAzureStream(chatStream(value), true, callbacks), /retry/)
-    assert.doesNotMatch(result.text, /files|style.css|\s{80}|```/)
-  }
+
+test('Azure endpoint may already include /openai/v1', () => {
+  const base = 'https://example.openai.azure.com'
+  for (const suffix of ['', '/', '/openai/v1', '/openai/v1/'])
+    assert.equal(responsesUrl(base + suffix), base + '/openai/v1/responses')
 })
 
-test('each model sees only permitted tools and streams public text without tool arguments', async () => {
-  for (const model of ['gpt-5.4-mini', 'gpt-oss-120b']) {
-    for (const plan of [true, false]) {
-      const request = agentRequest('https://example.com', model, 'instructions', 'context', 500, {
-        plan,
-      })
-      const schema = JSON.stringify(request.body)
-      assert.equal(request.body.model, model)
-      assert.equal(request.chat, model !== 'gpt-5.4-mini')
-      assert.equal(schema.includes('write_file'), !plan)
-      assert.equal(schema.includes('compile'), !plan)
-      const raw = JSON.stringify(
-        plan
-          ? { kind: 'plan', tools: [], message: 'Proposed layout', suggestion: '' }
-          : {
-              kind: 'finish',
-              tools: [{ tool: 'create_file', path: 'a.ts', text: 'secret' }],
-              message: 'Private draft',
-              suggestion: '',
-            },
-      )
-      const body = request.chat
-        ? stream([
-            {
-              choices: [{ delta: { content: raw }, finish_reason: 'stop' }],
-              usage: { total_tokens: 73 },
-            },
-          ])
-        : stream([
-            { type: 'response.function_call_arguments.delta', delta: raw },
-            {
-              type: 'response.output_item.done',
-              item: { type: 'function_call', name: 'rally_step', arguments: raw },
-            },
-            { type: 'response.completed', response: { usage: { total_tokens: 73 } } },
-          ])
-      const { result, callbacks } = capture()
-      assert.equal(await readAzureStream(body, request.chat, callbacks, true), raw)
-      assert.equal(result.text, plan ? 'Proposed layout' : '')
-      assert.equal(result.tokens, 73)
-    }
+test('every deployment uses streaming Responses with one strict step tool', () => {
+  const { url, body } = agentRequest('https://example.test', 'gpt-5.4-mini', 'i', '{}', 1000)
+  const request = body as Record<string, any>
+  assert.equal(url, 'https://example.test/openai/v1/responses')
+  assert.equal(request.stream, true)
+  assert.equal(request.store, false)
+  assert.equal(request.tools[0].name, 'rally_step')
+  assert.equal(request.tools[0].strict, true)
+  assert.equal(request.parallel_tool_calls, false)
+})
+
+test('unusable replies are told apart from limits, cancellations and good steps', async () => {
+  const raw = '{"kind":"finish","tools":[],"message":"","suggestion":""}'
+  const call = { type: 'function_call', name: 'rally_step', arguments: raw }
+  const done = { type: 'response.output_item.done', item: call }
+  const read = (body: ReadableStream<Uint8Array>) => readAzureStream(body, capture().callbacks)
+  assert.equal(await read(stepStream(raw)), raw)
+  for (const [events, detail] of [
+    [[], /stopped before it was complete/],
+    [[done], /stopped before it was complete/],
+    [[{ type: 'response.completed' }], /empty/],
+    [[done, done, { type: 'response.completed' }], /exactly one step/],
+    [[{ ...done, item: { ...call, name: 'other' } }], /exactly one step/],
+    [[{ kind: 'not an event' }], /malformed/],
+  ] as const)
+    await assert.rejects(
+      read(stream([...events])),
+      (e: unknown) => e instanceof BadReply && detail.test(e.detail),
+    )
+  const failing = (error: Error) =>
+    new ReadableStream<Uint8Array>({ start: (controller) => controller.error(error) })
+  await assert.rejects(read(failing(new TypeError('terminated'))), BadReply)
+  await assert.rejects(read(failing(new DOMException('Stopped', 'AbortError'))), { name: 'AbortError' })
+})
+
+test('answers stream across split escapes, and misplaced code never reaches the chat', async () => {
+  const text = async (message: string, tools: unknown[] = []) => {
+    const { result, callbacks } = capture()
+    const raw = JSON.stringify({ kind: 'answer', tools, message, suggestion: '' })
+    assert.equal(await readAzureStream(stepStream(raw, 1), callbacks), raw)
+    return result.text
+  }
+  assert.equal(
+    await text('Try "headline"\nKeep the UI 🌿 bright.'),
+    'Try "headline"\nKeep the UI 🌿 bright.',
+  )
+  assert.equal(await text('Here\n```json\n{"files":[]}\n```'), 'Here')
+  assert.equal(await text('Here' + '\u202f'.repeat(100)), 'Here')
+  assert.equal(await text('Done', [{ tool: 'compile' }]), '')
+})
+
+test('each mode sees only its permitted tools and streams public text without tool arguments', async () => {
+  for (const plan of [true, false]) {
+    const request = agentRequest('https://example.com', 'gpt-5.4-mini', 'instructions', 'context', 500, {
+      plan,
+    })
+    const schema = JSON.stringify(request.body)
+    assert.equal(request.body.model, 'gpt-5.4-mini')
+    assert.equal(schema.includes('write_file'), !plan)
+    assert.equal(schema.includes('compile'), !plan)
+    const raw = JSON.stringify(
+      plan
+        ? { kind: 'plan', tools: [], message: 'Proposed layout', suggestion: '' }
+        : {
+            kind: 'finish',
+            tools: [{ tool: 'create_file', path: 'a.ts', text: 'secret' }],
+            message: 'Private draft',
+            suggestion: '',
+          },
+    )
+    const { result, callbacks } = capture()
+    assert.equal(await readAzureStream(stepStream(raw), callbacks), raw)
+    assert.equal(result.text, plan ? 'Proposed layout' : '')
+    assert.equal(result.tokens, 73)
   }
 })
 
@@ -183,25 +130,13 @@ test('agent clarifications stay buffered until the server can handle delegated r
     suggestion: '',
   }
   const raw = JSON.stringify(value)
-  for (const chat of [true, false]) {
-    const { result, callbacks } = capture()
-    const body = chat
-      ? chatStream(value)
-      : stream([
-          { type: 'response.function_call_arguments.delta', delta: raw },
-          {
-            type: 'response.output_item.done',
-            item: { type: 'function_call', name: 'rally_step', arguments: raw },
-          },
-          { type: 'response.completed' },
-        ])
-    assert.equal(await readAzureStream(body, chat, callbacks, true), raw)
-    assert.equal(result.text, '')
-  }
+  const { result, callbacks } = capture()
+  assert.equal(await readAzureStream(stepStream(raw), callbacks), raw)
+  assert.equal(result.text, '')
 })
 
-test('both Azure adapters reserve final edit requests for mutations or a terminal response', () => {
-  for (const model of ['gpt-oss-120b', 'gpt-5.4-mini']) {
+test('the final edit request is reserved for mutations or a terminal response', () => {
+  for (const model of ['gpt-5.4-mini']) {
     const request = agentRequest('https://example.test', model, 'finish', '{}', 6000, { final: true })
     const schema = JSON.stringify(request.body)
     assert.match(schema, /edit_file/)
@@ -212,7 +147,7 @@ test('both Azure adapters reserve final edit requests for mutations or a termina
 })
 
 test('edit retries cannot terminate with advice alone, while ordinary questions remain available', () => {
-  for (const model of ['gpt-oss-120b', 'gpt-5.4-mini']) {
+  for (const model of ['gpt-5.4-mini']) {
     for (const final of [true, false]) {
       const retry = JSON.stringify(
         agentRequest('https://example.test', model, '', '{}', 6000, { final, retryEdit: true }).body,
@@ -229,8 +164,8 @@ test('edit retries cannot terminate with advice alone, while ordinary questions 
   }
 })
 
-test('a file group request is limited to its own paths on both adapters', () => {
-  for (const model of ['gpt-oss-120b', 'gpt-5.4-mini']) {
+test('a file group request is limited to its own paths', () => {
+  for (const model of ['gpt-5.4-mini']) {
     const files = JSON.stringify(
       agentRequest('https://example.test', model, '', '{}', 6000, {
         stage: { type: 'files', paths: ['src/Screen.tsx'] },
@@ -241,7 +176,7 @@ test('a file group request is limited to its own paths on both adapters', () => 
   }
 })
 
-test('earlier steps are replayed as a conversation in each API format', () => {
+test('earlier steps are replayed as a conversation', () => {
   const turns = [
     { input: '{"request":"Fix it"}', step: { kind: 'continue', tools: [], message: 'Reading' } },
     { input: '{"results":[1]}', step: { kind: 'continue', tools: [], message: 'Editing' } },
@@ -268,27 +203,15 @@ test('earlier steps are replayed as a conversation in each API format', () => {
     },
     { type: 'function_call_output', call_id: 'step_1', output: '{"results":[2]}' },
   ])
-  const chat = agentRequest('https://example.test', 'gpt-oss-120b', 'i', '{"results":[2]}', 6000, {
-    turns,
-  }).body as Record<string, any>
-  assert.deepEqual(
-    chat.messages.map((m: { role: string }) => m.role),
-    ['system', 'user', 'assistant', 'user', 'assistant', 'user'],
-  )
-  assert.equal(chat.messages[2].content, JSON.stringify(turns[0].step))
-  assert.equal(chat.messages.at(-1).content, '{"results":[2]}')
 })
 
-test('reasoning is requested only from models that support it, in their own format', () => {
+test('reasoning is requested only from models that support it', () => {
   const body = (model: string, effort?: 'none' | 'medium') =>
     agentRequest('https://example.test', model, 'i', '{}', 6000, { effort }).body as Record<string, any>
   assert.deepEqual(body('gpt-5.4-mini', 'medium').reasoning, { effort: 'medium' })
   assert.deepEqual(body('gpt-5.4-mini', 'medium').include, ['reasoning.encrypted_content'])
-  assert.equal(body('gpt-oss-120b', 'medium').reasoning_effort, 'medium')
-  assert.equal(body('gpt-oss-120b', 'medium').reasoning, undefined)
   assert.equal(body('gpt-4.1-mini', 'medium').reasoning, undefined)
-  for (const model of ['gpt-5.4-mini', 'gpt-oss-120b'])
-    assert.doesNotMatch(JSON.stringify(body(model, 'none')), /reasoning/)
+  assert.doesNotMatch(JSON.stringify(body('gpt-5.4-mini', 'none')), /reasoning/)
 })
 
 test('a Responses stream hands back everything a step returned, so reasoning can be replayed', async () => {
@@ -303,14 +226,12 @@ test('a Responses stream hands back everything a step returned, so reasoning can
       ...items.map((item) => ({ type: 'response.output_item.done', item })),
       { type: 'response.completed', response: { usage: { total_tokens: 9 } } },
     ]),
-    false,
     {
       ...capture().callbacks,
       output: (kept) => {
         output = kept
       },
     },
-    true,
   )
   assert.deepEqual(output, items)
 })
@@ -324,7 +245,7 @@ test('a Responses output limit records billed usage and never executes incomplet
       response: { incomplete_details: { reason: 'max_output_tokens' }, usage: { total_tokens: 7070 } },
     },
   ])
-  await assert.rejects(readAzureStream(body, false, callbacks, true), /output limit/)
+  await assert.rejects(readAzureStream(body, callbacks), /output limit/)
   assert.equal(result.tokens, 7070)
   assert.equal(result.text, '')
 })
@@ -354,12 +275,41 @@ test('a Chat reply on the Responses API is structured text, not a forced functio
       { type: 'response.output_text.delta', delta: raw.slice(30) },
       { type: 'response.completed', response: { usage: { total_tokens: 41 } } },
     ]),
-    false,
     callbacks,
-    true,
     true,
   )
   assert.equal(reply, raw)
   assert.equal(result.text, 'In the last task I ran npm test.')
   assert.equal(result.tokens, 41)
+})
+
+test('a stream names each file as the model starts writing it, never text inside a file', async () => {
+  const step = JSON.stringify({
+    kind: 'continue',
+    tools: [
+      { tool: 'read_file', path: 'src/read.ts', start: 0, end: 0 },
+      {
+        tool: 'create_file',
+        path: 'src/data.ts',
+        // Source that looks like a step of its own, longer than the scan window.
+        text: 'const a = {"tool":"write_file","path":"src/fake.ts"}; const b = {"x.y":"z"}\n'.repeat(40),
+      },
+      { tool: 'edit_file', path: 'src/App.tsx', match: 'a.b', text: 'c' },
+    ],
+    message: 'Added data.',
+    suggestion: '',
+  })
+  const group = JSON.stringify({ files: { 'src/store.tsx': 'let a = 1', 'src/style.css': 'a{b:c}' } })
+  for (const [raw, expected] of [
+    [step, ['src/data.ts', 'src/App.tsx']],
+    [group, ['src/store.tsx', 'src/style.css']],
+  ] as const)
+    for (const size of [1, 7, 5000]) {
+      const seen: string[] = []
+      await readAzureStream(stepStream(raw, size), {
+        ...capture().callbacks,
+        writing: (path) => seen.push(path),
+      })
+      assert.deepEqual(seen, expected, 'chunks of ' + size)
+    }
 })

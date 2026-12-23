@@ -47,7 +47,7 @@ const schema = z
     AI_USER_TOKENS: count(500000),
     AI_GLOBAL_TOKENS: count(5000000),
     AI_CONCURRENCY: count(3),
-    AI_REQUEST_GAP_MS: z.coerce.number().int().min(0).max(60000).default(5000),
+    AI_REQUEST_GAP_MS: z.coerce.number().int().min(0).max(60000).default(500),
     // Tasks carry the project and the conversation in context, so they take more steps and tokens.
     AI_TASK_CALLS: count(40),
     AI_TASK_TOKENS: count(1500000),
@@ -116,7 +116,6 @@ export function contextWindow(model: string) {
   const configured = env.AI_CONTEXT_WINDOWS[model]
   if (configured) return configured
   if (/gpt-5/i.test(model)) return 400_000
-  if (/gpt-oss/i.test(model)) return 131_072
   return 128_000
 }
 export const models = [
