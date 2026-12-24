@@ -3,7 +3,8 @@ import { z } from 'zod'
 import { ensure, Problem } from '@rally/shared'
 import { stepSchema } from './tools.ts'
 import { BadReply, type Turn } from './budget.ts'
-import { stageSchema, type CallStage, type TitleStage } from './build-plan.ts'
+import { stageSchema, type CallStage } from './build-plan.ts'
+import type { HelperStage } from './helper.ts'
 
 // The shape of a step, reading one from a stream and what to do when Bedrock refuses a request.
 
@@ -12,7 +13,8 @@ export type StepOptions = {
   // The task's last step: it must end the task, so it cannot continue or read.
   final?: boolean
   retryEdit?: boolean
-  stage?: CallStage | TitleStage
+  stage?: CallStage | HelperStage
+  effort?: 'low' | 'medium'
   turns?: Turn[]
 }
 export type StepInput = {
@@ -22,6 +24,7 @@ export type StepInput = {
   maxTokens: number
   schema: Record<string, unknown>
   turns: Turn[]
+  effort?: 'low' | 'medium'
 }
 export type Usage = { total: number; input?: number; cached?: number }
 export type Callbacks = {
@@ -81,8 +84,12 @@ export function refusal(status: number | undefined, headers?: Headers) {
 
 const stopped = (e: unknown) => ['AbortError', 'TimeoutError'].includes((e as Error)?.name)
 
-// Send a request and hand each server-sent event to on. A dropped connection can be asked again. A
-// cancelled or timed out task cannot.
+// How long a model may send nothing before the request counts as dropped. Working ones have been
+// quiet for up to 15 seconds.
+const silence = 90_000
+
+// Send a request and hand each server-sent event to on. A dropped or silent connection can be asked
+// again. A cancelled or timed out task cannot.
 export async function stream(
   url: string,
   key: string,
@@ -90,6 +97,32 @@ export async function stream(
   signal: AbortSignal,
   cb: Callbacks,
   on: (event: unknown) => void,
+) {
+  const quiet = new AbortController()
+  let timer: NodeJS.Timeout | undefined
+  const heard = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => quiet.abort(), silence)
+  }
+  heard()
+  try {
+    await receive(url, key, body, AbortSignal.any([signal, quiet.signal]), cb, on, heard)
+  } catch (e) {
+    if (quiet.signal.aborted && !signal.aborted) throw new BadReply('the model stopped responding')
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function receive(
+  url: string,
+  key: string,
+  body: string,
+  signal: AbortSignal,
+  cb: Callbacks,
+  on: (event: unknown) => void,
+  heard: () => void,
 ) {
   let response: Response
   try {
@@ -109,10 +142,14 @@ export async function stream(
     await response.body?.cancel().catch(() => {})
     throw refusal(response.status, response.headers)
   }
-  await readEvents(response.body, on)
+  await readEvents(response.body, on, heard)
 }
 
-export async function readEvents(body: ReadableStream<Uint8Array>, on: (event: unknown) => void) {
+export async function readEvents(
+  body: ReadableStream<Uint8Array>,
+  on: (event: unknown) => void,
+  heard?: () => void,
+) {
   const parser = createParser({
     onEvent({ data }) {
       if (data === '[DONE]') return
@@ -140,6 +177,7 @@ export async function readEvents(body: ReadableStream<Uint8Array>, on: (event: u
     for (;;) {
       const { done, value } = await read()
       if (done) break
+      heard?.()
       received += value.length
       ensure(received < 8_000_000, 'Response too large')
       parser.feed(decoder.decode(value, { stream: true }))

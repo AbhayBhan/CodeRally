@@ -3,7 +3,13 @@ import { test } from 'node:test'
 import { inverse, reconcile, type Post, type Source, type Change } from '@rally/shared'
 import { runAgent } from '../../backend/src/agent/orchestrator.ts'
 import { BadReply } from '../../backend/src/agent/budget.ts'
-import { announcesEdits, unconnected } from '../../backend/src/agent/heuristics.ts'
+import {
+  announcesEdits,
+  errorGroups,
+  importHint,
+  unconnected,
+} from '../../backend/src/agent/heuristics.ts'
+import { failureText } from '../../backend/src/agent/test-output.ts'
 import { applyChecked } from '../../backend/src/agent/apply.ts'
 import { fingerprint } from '../../backend/src/agent/compile.ts'
 import { materialize } from '../../backend/src/agent/tree.ts'
@@ -2677,4 +2683,221 @@ test('new files the page never loads go back once to be connected', async () => 
     ),
     ['src/a.css'],
   )
+})
+
+const at = (path: string, text = ''): Source => ({ id: path, path, folder: false, text })
+
+test('an import that leads nowhere is answered with the path that works', () => {
+  const sources = [
+    at('src/game/HUD.ts', "import { Car } from '../car/Car'"),
+    at('src/game/car/Car.ts'),
+    at('src/game/car/Car.css'),
+    at('src/ui/index.ts'),
+    at('server/src/api.ts'),
+  ]
+  const typescript = (path: string, name: string) => ({
+    message: `npm run typecheck failed:\n${path}(2,21): error TS2307: Cannot find module '${name}' or its corresponding type declarations.`,
+  })
+  // The error that kept a real task busy for 17 steps.
+  assert.match(
+    importHint(typescript('src/game/HUD.ts', '../car/Car'), sources)!,
+    /In src\/game\/HUD\.ts, change the import '\.\.\/car\/Car' to '\.\/car\/Car'\. .*means src\/car\/Car, which does not exist; the file is src\/game\/car\/Car\.ts/,
+  )
+  // An ending the import already had stays, and an index file goes by its folder.
+  assert.match(
+    importHint(typescript('src/game/HUD.ts', '../car/Car.js'), sources)!,
+    /to '\.\/car\/Car\.js'/,
+  )
+  assert.match(importHint(typescript('src/game/HUD.ts', './ui'), sources)!, /to '\.\.\/ui'/)
+  assert.match(
+    importHint(typescript('server/src/api.ts', './Car'), sources)!,
+    /'\.\.\/\.\.\/src\/game\/car\/Car'/,
+  )
+  assert.match(
+    importHint(typescript('src/game/HUD.ts', './Missing'), sources)!,
+    /no project file has that name/,
+  )
+  // The path from the project root, which a model wrote after reading a hint.
+  assert.match(
+    importHint(typescript('src/game/HUD.ts', 'src/game/car/Car'), sources)!,
+    /to '\.\/car\/Car'\. Imports of project files are relative/,
+  )
+  // Vite prints the full path in the container. The instant compiler names the file separately.
+  const vite = 'Could not resolve "../car/Car" from "/home/node/.rally/agent/src/game/HUD.ts"'
+  assert.match(importHint({ message: vite }, sources)!, /to '\.\/car\/Car'/)
+  const instant = {
+    message: 'Cannot import ../car/Car. Use a relative file or react.',
+    path: 'src/game/HUD.ts',
+  }
+  assert.match(importHint(instant, sources)!, /to '\.\/car\/Car'/)
+  assert.equal(importHint(typescript('src/game/HUD.ts', './car/Car'), sources), undefined)
+  assert.equal(importHint({ message: "error TS2307: Cannot find module 'three'" }, sources), undefined)
+})
+
+test('a failing type check shows its first errors, and an error is recognized after its line moves', () => {
+  const error = (line: number, text: string) => `src/a.ts(${line},5): error TS2322: ${text}`
+  const long = failureText(
+    ['> tsc', error(1, 'First ' + 'x'.repeat(900)), ...Array(20).fill(error(9, 'y'.repeat(200)))].join(
+      '\n',
+    ),
+  )
+  assert.match(long, /^src\/a\.ts\(1,5\): error TS2322: First/)
+  assert.match(long, /\d+ more type errors$/)
+  assert.ok(long.length <= 1900)
+  assert.equal(
+    failureText('x'.repeat(3000) + 'AssertionError'),
+    ('x'.repeat(3000) + 'AssertionError').slice(-1900),
+  )
+  const groups = (...messages: string[]) => [...errorGroups(messages.map((message) => ({ message })))]
+  const [[key, group]] = groups(error(4, "Cannot find '../x'"))
+  assert.deepEqual(groups([error(88, "Cannot find '../x.ts'"), error(90, 'Other')].join('\n')), [
+    [key, { count: 2, text: "src/a.ts: Cannot find '../x.ts'" }],
+  ])
+  assert.equal(group.count, 1)
+  const [[timed]] = groups('AssertionError: at src/a.test.ts:4:2 in 12 ms')
+  assert.equal(groups('AssertionError: at src/a.test.ts:9:7 in 8ms')[0][0], timed)
+})
+
+// A project whose check fails until src/App.tsx holds the right import.
+const broken = "src/App.tsx(1,1): error TS2305: Module './x' has no exported member 'Y'."
+const circling = {
+  ...options,
+  calls: 14,
+  repairs: 3,
+  check: async (sources: Source[]) =>
+    sources.find((f) => f.path === app.path)!.text.includes('Right') ? [] : [{ message: broken }],
+}
+
+test('an error that survives a fix gets a second opinion, and the model is told to change its approach', async () => {
+  const asked: Record<string, any>[] = []
+  const events: string[] = []
+  const inputs: Record<string, any>[] = []
+  const titles = ['Wrong', 'Still wrong', 'Wrong again', 'Right']
+  const opinion = { cause: 'Y is not exported.', path: app.path, replace: 'Still wrong', with: 'Right' }
+  const result = await runAgent({
+    ...circling,
+    activity: (e) => events.push(e),
+    async ask(type, input) {
+      assert.equal(type, 'unstick')
+      asked.push(input)
+      return opinion as never
+    },
+    async call(input) {
+      inputs.push(JSON.parse(input))
+      const n = inputs.length - 1
+      return step(
+        'finish',
+        [{ ...edit, match: n ? titles[n - 1] : edit.match, text: titles[n] }],
+        'Try ' + n,
+      )
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  // The first failure is an ordinary repair.
+  assert.equal(inputs[1].nextStep, undefined)
+  assert.equal(inputs[1].secondOpinion, undefined)
+  assert.match(
+    inputs[2].nextStep,
+    /going in circles.*did not remove: src\/App\.tsx: Module.*change your approach/,
+  )
+  assert.deepEqual(inputs[2].secondOpinion, opinion)
+  // The next one would edit text that is no longer there, so it is not passed on.
+  assert.equal(asked.length, 2)
+  assert.match(inputs[3].nextStep, /going in circles/)
+  assert.doesNotMatch(inputs[3].nextStep, /secondOpinion/)
+  assert.match(asked[1].tried.join(), /Replaced Still wrong with Right/)
+  assert.match(asked[0].error, /TS2305/)
+  assert.match(asked[0].files[0].text, /Still wrong/)
+  assert.ok(events.some((e) => /same error survived/.test(e)))
+})
+
+test('steps that only inspect a failing draft bring a fresh look, then stop with the draft kept', async () => {
+  let asked = 0
+  let calls = 0
+  const reminders: (string | undefined)[] = []
+  const inspect = (withHelp: boolean) => {
+    asked = calls = reminders.length = 0
+    return runAgent({
+      ...circling,
+      repairs: 2,
+      ask: withHelp ? async () => (asked++, undefined) : undefined,
+      runCommand: async () => ({
+        exitCode: 0,
+        timedOut: false,
+        output: 'ok',
+        seconds: 1,
+        files: [],
+        deletes: [],
+      }),
+      async call(input) {
+        reminders.push(JSON.parse(input).nextStep)
+        return calls++
+          ? step('continue', [{ tool: 'run_command', command: 'cat ' + calls }])
+          : step('finish', [edit])
+      },
+    })
+  }
+  for (const withHelp of [true, false]) {
+    const result = await inspect(withHelp)
+    assert.equal(result.kind, 'stopped')
+    assert.match(result.stopReason!, /same error without changing the draft/)
+    assert.equal(result.changes?.length, 1)
+    // One edit, three looks, the reminder, then four more looks.
+    assert.equal(calls, 8)
+    assert.equal(asked, withHelp ? 1 : 0)
+    assert.equal(reminders[3], undefined)
+    assert.match(reminders[4]!, /going in circles.*changed nothing/)
+  }
+})
+
+test('a reply that stops partway is sent back for the edits, and a real answer is not', async () => {
+  const reply = 'The file was not found at the expected path. The structure needs another look.'
+  for (const outcome of ['unfinished', 'answered', undefined]) {
+    let calls = 0
+    const result = await runAgent({
+      ...options,
+      check: async () => [],
+      ask: async (type, input) => {
+        assert.equal(type, 'ending')
+        assert.equal((input as { reply: string }).reply, reply)
+        return (outcome ? { outcome } : undefined) as never
+      },
+      call: async () => (calls++ ? step('finish', [edit]) : step('answer', [], reply)),
+    })
+    assert.equal(result.kind, outcome === 'unfinished' ? 'finish' : 'answer')
+  }
+})
+
+test('work after a passing finish that never passes again leaves the passing draft on offer', async () => {
+  const run = (end: (calls: number) => unknown, extra = {}) => {
+    let calls = 0
+    return runAgent({
+      ...options,
+      review: true,
+      calls: 5,
+      check: async (sources) =>
+        sources.find((f) => f.path === app.path)!.text.includes('Worse') ? [{ message: 'broken' }] : [],
+      call: async (_input, { stage }) => {
+        if (stage) return { items: [{ item: 'Faster', status: 'missing', note: '' }] }
+        if (!calls++) return step('finish', [edit], 'Updated the title.')
+        if (calls === 2) return step('continue', [{ ...edit, match: 'Updated title', text: 'Worse' }])
+        return end(calls)
+      },
+      ...extra,
+    })
+  }
+  const limit = await run((calls) => step('continue', [{ ...read, start: 1, end: calls }]))
+  const late = await run(
+    () => {
+      throw new Error('aborted')
+    },
+    // After the deadline the task cannot report activity any more.
+    { timedOut: () => true },
+  )
+  for (const result of [limit, late]) {
+    assert.equal(result.kind, 'partial')
+    assert.match(result.changes![0].after!.text, /Updated title/)
+    assert.match(result.stopReason!, /last version that passed its checks/)
+    assert.match(result.reply, /press Continue to finish it[^]*✗ Faster/)
+  }
 })

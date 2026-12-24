@@ -39,5 +39,5 @@ export const companyTokens: Record<string, number> = {
 }
 // The models people can choose from.
 export const choices = Object.keys(catalogue).filter((name) => !catalogue[name].internal)
-// Names new conversations.
-export const titleModel = 'gpt-oss-20b'
+// Names conversations and makes the small decisions in helper.ts.
+export const helperModel = 'gpt-oss-20b'

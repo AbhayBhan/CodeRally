@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { BadReply, OutputLimit } from '../../backend/src/agent/budget.ts'
 import { sendStep, stepRequest, Throttled } from '../../backend/src/agent/bedrock.ts'
-import { catalogue, choices, companyTokens, titleModel } from '../../backend/src/agent/models.ts'
+import { catalogue, choices, companyTokens, helperModel } from '../../backend/src/agent/models.ts'
 import { readCompletions } from '../../backend/src/agent/completions.ts'
 import { readEvents, type Callbacks, type StepOptions } from '../../backend/src/agent/step.ts'
 
@@ -84,7 +84,7 @@ test('a step is one forced tool call, whichever model runs it', () => {
     assert.equal(body.tool_choice.function.name, 'rally_step')
     assert.deepEqual(body.stream_options, { include_usage: true })
     assert.match(body.messages[0].content, /calling rally_step exactly once/)
-    assert.equal('reasoning_effort' in body, name === titleModel)
+    assert.equal('reasoning_effort' in body, name === helperModel)
   }
 })
 
@@ -96,8 +96,8 @@ test('models limited for each company are ones people can choose', () => {
 })
 
 test('conversations are named by a small model nobody can choose', () => {
-  assert.ok(!choices.includes(titleModel))
-  const { body } = request(titleModel, { stage: { type: 'title' } })
+  assert.ok(!choices.includes(helperModel))
+  const { body } = request(helperModel, { stage: { type: 'title' } })
   assert.equal(body.model, 'openai.gpt-oss-20b')
   assert.equal(body.reasoning_effort, 'low')
   assert.match(JSON.stringify(body.tools), /"title"/)
@@ -334,4 +334,46 @@ test('a stream names each file as the model starts writing it, never text inside
       })
       assert.deepEqual(seen, expected, 'chunks of ' + size)
     }
+})
+
+test('a model that goes silent is asked again, but a slow one and a cancelled task are left alone', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const send = (pauses: number[], signal: AbortSignal) => {
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+      const parts = await new Response(stepStream('{"kind":"finish"}')).text()
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason))
+            for (const ms of pauses) {
+              await new Promise((resolve) => setTimeout(resolve, ms))
+              if (init.signal!.aborted) return
+              controller.enqueue(new TextEncoder().encode(': waiting\n\n'))
+            }
+            controller.enqueue(new TextEncoder().encode(parts))
+            controller.close()
+          },
+        }),
+      )
+    })
+    const options = { region: 'ap-south-1', key: 'key', signal }
+    return sendStep(JSON.stringify(request(qwen).body), options, { text() {}, usage() {} })
+  }
+  const pass = async (seconds: number) => {
+    for (let s = 0; s < seconds; s++) {
+      t.mock.timers.tick(1000)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+  const slow = send([80_000, 80_000], new AbortController().signal)
+  await pass(170)
+  assert.equal(await slow, '{"kind":"finish"}')
+  const silent = assert.rejects(send([200_000], new AbortController().signal), /could not be used/)
+  await pass(95)
+  await silent
+  const task = new AbortController()
+  const cancelled = assert.rejects(send([200_000], task.signal), { name: 'AbortError' })
+  await pass(5)
+  task.abort()
+  await cancelled
 })

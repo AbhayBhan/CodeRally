@@ -191,6 +191,8 @@ export type TaskContext = {
   // check errors. Its draft is already staged.
   resume?: {
     goal: string
+    // What the user said when continuing, if more than "continue".
+    message?: string
     stoppedBecause?: string
     lastProgress?: string
     remainingErrors?: string

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { sendStep, stepRequest, Throttled } from '../agent/bedrock.ts'
-import { catalogue, titleModel } from '../agent/models.ts'
+import { catalogue } from '../agent/models.ts'
 import {
   ensure,
   isWorkspaceProject,
@@ -29,12 +29,14 @@ import {
   addsTests,
   asksForTests,
   asksToWriteTests,
+  failureText,
   isTestFile,
   ranNoTests,
 } from '../agent/test-output.ts'
 import { contextWindow, env, models } from '../config.ts'
 import { history, posts } from '../repository/collections.ts'
 import { reserve, TokenAllowance } from './allowance.ts'
+import { askHelper } from './helper.ts'
 import type { Room } from './room.ts'
 
 type Request = Extract<Action, { type: 'send' }>
@@ -50,36 +52,10 @@ async function nameThread(r: Room, thread: string, prompt: string, user: User) {
   if (naming.has(thread)) return
   naming.add(thread)
   try {
-    let title = fallbackTitle(prompt)
-    if (!env.AI_PAUSED)
-      try {
-        const settle = await reserve(user.id, titleModel, 3000, false)
-        let used = 0
-        try {
-          const stage = { type: 'title' } as const
-          const request = stepRequest(
-            catalogue[titleModel],
-            stageInstructions(stage),
-            JSON.stringify({ message: prompt.slice(0, 2000) }),
-            1000,
-            { stage },
-          )
-          const reply = await sendStep(
-            JSON.stringify(request.body),
-            {
-              region: env.BEDROCK_REGION,
-              key: env.BEDROCK_API_KEY,
-              signal: AbortSignal.timeout(20000),
-            },
-            { text() {}, usage: (u) => (used = u.total) },
-          )
-          title = cleanTitle(String(JSON.parse(reply).title ?? '')) || title
-        } finally {
-          await settle(used)
-        }
-      } catch (e) {
-        console.warn(JSON.stringify({ event: 'thread_title', error: (e as Error).name }))
-      }
+    const named = await askHelper(user.id, 'title', { message: prompt.slice(0, 2000) }).catch(
+      () => undefined,
+    )
+    const title = cleanTitle(named?.title ?? '') || fallbackTitle(prompt)
     await r.run(async () => {
       if (r.deleted || !r.data.threads.find((t) => t.id === thread)?.auto) return
       await r.save({ threads: r.data.threads.map((t) => (t.id === thread ? { id: t.id, title } : t)) })
@@ -153,21 +129,24 @@ export async function send(r: Room, user: User, a: Request) {
     const file = (c.after ?? c.before)!
     return { path: file.path, text: c.after?.text ?? null }
   })
-  // Continue a stopped task from its saved draft. The Continue button names the task; a bare
-  // "continue" picks the author's latest task in this thread if it stopped with a draft.
+  // Continue a stopped task from its saved draft. The Continue button names the task. Otherwise it is
+  // the author's latest task in this thread, not counting later ones that changed nothing, if it
+  // stopped with a draft and the message is a bare "continue" or carries on from that work.
   let from: Post | undefined
+  let added: string | undefined
   if (a.mode === 'review' || a.mode === 'auto') {
     let candidate: Post | undefined
     if (a.continueOf)
       candidate = (await posts.findOne({ _id: a.continueOf, project: r.id, 'data.thread': a.thread }))
         ?.data
-    else if (continueOnly.test(a.prompt)) {
-      const [latest] = await posts
+    else if (!related) {
+      const latest = await posts
         .find({ project: r.id, 'data.thread': a.thread, 'data.mode': { $ne: 'comment' } })
         .sort({ 'data.at': -1 })
-        .limit(1)
+        .limit(5)
         .toArray()
-      if (latest?.data.actor.id === user.id) candidate = latest.data
+      candidate = latest.find(({ data }) => data.changes?.length)?.data
+      if (candidate?.actor.id !== user.id) candidate = undefined
     }
     candidate = candidate && r.present(candidate)
     const resumable =
@@ -175,14 +154,39 @@ export async function send(r: Room, user: User, a: Request) {
       candidate.changes?.length &&
       (candidate.status === 'failed' || candidate.status === 'review')
     if (a.continueOf) ensure(resumable, 'That draft can no longer be continued.')
-    if (resumable) from = candidate
+    if (resumable && (a.continueOf || continueOnly.test(a.prompt))) from = candidate
+    else if (resumable) {
+      const { goal, prompt, changes, reply } = candidate!
+      const answer = await askHelper(
+        user.id,
+        'resume',
+        {
+          task: (goal ?? prompt).slice(-3000),
+          files: changes!.map((c) => (c.after ?? c.before)!.path).slice(0, 60),
+          stopped: reply.slice(0, 500),
+          message: a.prompt.slice(0, 3000),
+        },
+        { seconds: 5 },
+      )
+      if (answer?.carryOn) {
+        from = candidate
+        added = a.prompt
+      }
+    }
   }
   ensure(!(from && (a.reference || a.revisionOf)), 'Choose one reference.')
   const continued = from && { from: from.id, ...reconcile(base, from.changes!) }
-  const goal = from && (from.goal ?? from.prompt)
+  // Instructions that came with the message join the goal, so a later Continue keeps them too.
+  const goal =
+    from &&
+    [from.goal ?? from.prompt, added && 'The user then said, while continuing:\n' + added]
+      .filter(Boolean)
+      .join('\n\n')
+      .slice(-40_000)
   if (goal) post.goal = goal
   const resume: TaskContext['resume'] = from && {
     goal: goal!,
+    message: added,
     stoppedBecause: from.reply.slice(0, 500),
     lastProgress: from.activity
       .findLast((e) => /^(?:Progress|Plan) · /.test(e))
@@ -194,10 +198,14 @@ export async function send(r: Room, user: User, a: Request) {
     reset: continued!.conflicts.length
       ? continued!.conflicts.map((c) => (c.after ?? c.before)!.path)
       : undefined,
-    note: 'The user asked to continue this stopped attempt. Its unfinished draft is staged and in draftFiles. Finish resume.goal from it instead of starting over, and do not read those files again. diagnostics holds the checks it last failed. Files in resume.reset changed meanwhile and were left at their current version.',
+    note: 'The user asked to continue this stopped attempt. If resume.message is present, it is what they just said: do that first, and follow it where it differs from the rest of the goal. Its unfinished draft is staged and in draftFiles. Finish resume.goal from it instead of starting over, and do not read those files again. diagnostics holds the checks it last failed. Files in resume.reset changed meanwhile and were left at their current version.',
   }
   // Atomically claim a slot after the last awaited lookup.
-  ensure(active < env.AI_CONCURRENCY, 'AI busy. Try again shortly.', 429)
+  ensure(
+    active < env.AI_CONCURRENCY && !Array.from(r.jobs.values()).some((j) => j.user === user.id),
+    'AI busy. Try again shortly.',
+    429,
+  )
   active++
   const abort = new AbortController()
   post.status = 'running'
@@ -351,7 +359,10 @@ async function execute(
     const failure =
       result.install && result.install.exitCode !== 0
         ? 'Installing dependencies failed:\n' + result.install.output
-        : command + (result.timedOut ? ' timed out' : ' failed') + ':\n' + result.output
+        : command +
+          (result.timedOut ? ' timed out' : ' failed') +
+          ':\n' +
+          failureText(result.output, 1700)
     return [{ message: failure.slice(-1900) }]
   }
   try {
@@ -435,6 +446,11 @@ async function execute(
         workspace && runtimes
           ? (sources, command) => workspaceFor(r).exec(sources, command, 180, signal)
           : undefined,
+      ask: (type, input) =>
+        askHelper(post.actor.id, type, input, {
+          signal,
+          spent: (tokens) => (post.tokens = (post.tokens ?? 0) + tokens),
+        }),
       async call(input, { final, stage, turns }) {
         // A repair only returns small literal edits, after some reasoning.
         const output = stage?.type === 'repair' ? Math.min(outputTokens, 8000) : outputTokens
@@ -567,7 +583,8 @@ async function execute(
     })
     // A stopped task is saved with its draft even after its deadline, so it can be continued.
     const stopped = result.kind === 'stopped'
-    ;(stopped ? alive : guard)()
+    const settled = stopped || result.kind === 'partial' ? alive : guard
+    settled()
     const completed: Post = {
       ...post,
       reply:
@@ -592,7 +609,7 @@ async function execute(
       completed.activity = [...post.activity, result.stopReason ?? 'Stopped before finishing.']
       completed.remaining = result.checkOutput
     }
-    if (result.kind === 'blocked' && result.stopReason)
+    if ((result.kind === 'blocked' || result.kind === 'partial') && result.stopReason)
       completed.activity = [...post.activity, result.stopReason]
     const work = workSummary(result.changes, completed.activity)
     completed.summary = work && (stopped ? 'Unfinished draft, not applied:\n' + work : work)
@@ -608,7 +625,7 @@ async function execute(
       )
     } else
       await r.run(async () => {
-        ;(stopped ? alive : guard)()
+        settled()
         await r.put(completed)
       })
     // The continued task's draft now lives in this one.

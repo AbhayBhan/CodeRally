@@ -357,3 +357,83 @@ test('a company running out of one model keeps the others, and other companies k
   one.you!.used = 400_000
   assert.equal(states('devstral-2')[0], 'you close')
 })
+
+test('a message that carries on from a stopped draft resumes it, with its own instructions', async (t) => {
+  // Later than the earlier tests, whose pauses the shared queue still remembers.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 7_200_000 })
+  mockStore(t)
+  t.mock.method(accounts, 'findOne', async () => null)
+  t.mock.method(usage, 'findOneAndUpdate', async () => ({ tokens: 1, requests: 1 }))
+  const settled = t.mock.method(usage, 'updateMany', async () => ({}))
+  const user = { id: 'one', name: 'One' }
+  const file: Source = { id: 'hud', path: 'src/HUD.ts', folder: false, text: 'draft' }
+  const old = {
+    id: 'old',
+    thread: 'thread',
+    actor: user,
+    prompt: 'Build a driving game',
+    reply: 'Stopped before finishing',
+    mode: 'review',
+    status: 'failed',
+    resumable: true,
+    changes: [{ after: file }],
+    activity: [],
+  }
+  // A later request that changed nothing does not hide the draft.
+  const rows = [{ data: { id: 'later', actor: user, status: 'done', activity: [] } }, { data: old }]
+  const cursor = { sort: () => cursor, limit: () => cursor, toArray: async () => rows }
+  t.mock.method(posts, 'find', () => cursor)
+  t.mock.method(posts, 'findOne', async () => null)
+  let replies: (() => Response)[] = []
+  const sent: { model: string; reasoning_effort?: string }[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    // Only the small decision is answered; the task itself is not under test.
+    if (body.model !== 'openai.gpt-oss-20b') return new Response('no', { status: 400 })
+    sent.push(body)
+    return replies.shift()!()
+  })
+  async function say(prompt: string, answers: (() => Response)[]) {
+    replies = answers
+    sent.length = 0
+    let first: Post | undefined
+    let finished = false
+    const r = {
+      id: 'project',
+      data: { revision: 0, threads: [{ id: 'thread' }], items: [] },
+      sources: () => [],
+      present: (post: Post) => post,
+      jobs: new Map(),
+      check() {},
+      run: (operation: () => Promise<unknown>) => operation(),
+      put: async (post: Post) => {
+        first ??= structuredClone(post)
+        if (post.status !== 'running') finished = true
+      },
+      showUsage: async () => {},
+      broadcast() {},
+    } as unknown as Room
+    await send(r, user, { type: 'send', mode: 'review', thread: 'thread', files: [], prompt })
+    for (let turn = 0; turn < 20 && !finished; turn++) {
+      await setImmediate()
+      t.mock.timers.tick(5_000)
+    }
+    await setImmediate()
+    assert.ok(finished)
+    return first!.goal
+  }
+  const carryOn = (value: boolean) => () => stepResponse({ carryOn: value })
+  const goal = await say('Fix the import in HUD.ts, then finish.', [carryOn(true)])
+  assert.match(goal!, /^Build a driving game\n\n.*\nFix the import in HUD\.ts, then finish\.$/)
+  assert.equal(sent.length, 1)
+  assert.ok(settled.mock.callCount() > 0)
+  // A bare "continue" needs no decision.
+  assert.equal(await say('continue', []), 'Build a driving game')
+  assert.equal(sent.length, 0)
+  assert.equal(await say('Build a todo list instead', [carryOn(false)]), undefined)
+  // An unusable answer is asked for once more. Without one, the message starts a new task.
+  assert.ok(await say('and add rain', [() => stepResponse({ other: 1 }), carryOn(true)]))
+  assert.equal(sent.length, 2)
+  const failed = () => new Response('no', { status: 400 })
+  assert.equal(await say('and add rain', [failed]), undefined)
+})

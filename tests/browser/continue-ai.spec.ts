@@ -77,11 +77,20 @@ test('a stopped task keeps its draft across a restart and Continue finishes it',
     let n = 0,
       state = 'Stopped'
     while (/Stopped|Partial/.test(state) && n < 3) {
-      await articles.nth(n).getByRole('button', { name: 'Continue' }).click()
+      // The first time in words of its own, which the helper model has to understand, then the button.
+      if (n) await articles.nth(n).getByRole('button', { name: 'Continue' }).click()
+      else {
+        await page
+          .getByRole('textbox', { name: 'Message', exact: true })
+          .fill('Fix whatever is still broken and finish it. The page heading must say Daily Habits.')
+        await page.getByLabel('Send message').click()
+      }
       n++
       await expect(articles).toHaveCount(n + 1)
       state = await settle(n)
-      const activity = await articles.nth(n).locator('details').last().innerText()
+      // The list is collapsed once the task ends, which hides it from innerText.
+      const lines = articles.nth(n).locator('details:not(.context)').last()
+      const activity = (await lines.textContent())!
       console.log('CONTINUE ' + n, state, '\n' + activity)
       expect(activity).toMatch(/Continuing from the unfinished draft · \d+ changed files/)
       // The earlier draft is closed once its successor holds it.

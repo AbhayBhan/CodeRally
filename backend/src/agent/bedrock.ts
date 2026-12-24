@@ -15,10 +15,18 @@ export function stepRequest(
   maxTokens: number,
   options: StepOptions = {},
 ): StepRequest {
-  const { turns = [] } = options
+  const { turns = [], effort } = options
   const schema = schemaFor(options)
   return {
-    body: completionsBody({ model: model.bedrock, instructions, input, maxTokens, schema, turns }),
+    body: completionsBody({
+      model: model.bedrock,
+      instructions,
+      input,
+      maxTokens,
+      schema,
+      turns,
+      effort,
+    }),
   }
 }
 

@@ -126,7 +126,7 @@ Every model runs on Amazon Bedrock with one API key. Owners and editors pick one
 
 **Company limits.** `companyTokens` in `backend/src/agent/models.ts` lists the models that each company can use for only so many tokens a day. Add a model there to limit it. The other models count only toward the daily limits for each person and the whole server.
 
-New conversations are named by `gpt-oss-20b` (`openai.gpt-oss-20b`, $0.08 / $0.35), which nobody can choose in chat.
+**Helper model.** `gpt-oss-20b` (`openai.gpt-oss-20b`, $0.08 / $0.35) makes small decisions beside the chosen model, and nobody can choose it in chat. It names conversations, decides whether a message continues an unfinished draft, spots replies that stop partway, and gives a second opinion when Rally goes in circles. Its tokens count toward the person's daily limit, and a task goes on without it when it fails. The decisions are in `backend/src/agent/helper.ts`.
 
 The prices are AWS's list prices for `ap-south-1` in December 2026, before tax. From Mumbai, all of them process requests inside India. IDs and context windows are in `backend/src/agent/models.ts`; a new model also needs a display name in `packages/shared/src/models.ts`.
 

@@ -29,14 +29,22 @@ function conversation(turns: Turn[], input: string) {
   return [...messages, message(input)]
 }
 
-export function completionsBody({ model, instructions, input, maxTokens, schema, turns }: StepInput) {
+export function completionsBody({
+  model,
+  instructions,
+  input,
+  maxTokens,
+  schema,
+  turns,
+  effort = 'low',
+}: StepInput) {
   return {
     model,
     stream: true,
     stream_options: { include_usage: true },
     max_tokens: maxTokens,
     // GPT-OSS always reasons first. Its jobs here are small.
-    ...(model.startsWith('openai.gpt-oss') ? { reasoning_effort: 'low' } : {}),
+    ...(model.startsWith('openai.gpt-oss') ? { reasoning_effort: effort } : {}),
     messages: [{ role: 'system', content: instructions + callTool }, ...conversation(turns, input)],
     tools: [
       {

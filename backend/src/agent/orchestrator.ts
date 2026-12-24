@@ -32,9 +32,13 @@ import {
   type CallStage,
   type Stage,
 } from './build-plan.ts'
+import type { AskHelper, HelperAnswer } from './helper.ts'
 import {
   announcesEdits,
+  errorGroups,
   firstError,
+  importedFiles,
+  importHint,
   promisesMore,
   readsForQuestion,
   requestsFileRead,
@@ -79,6 +83,10 @@ const resultChars = 60_000
 // A task's conversation above this many tokens starts over from its current draft, because every
 // step sends the whole conversation again. Smaller context windows reach their own limit first.
 const maxTurnTokens = 120_000
+// Steps that leave a failing draft unchanged before Rally takes a fresh look at the error, and before
+// it stops because that did not help either.
+const circling = 3
+const stuckSteps = 7
 // Room for the instructions and the step schema in each request.
 const promptTokens = 10_000
 type Options = {
@@ -95,6 +103,8 @@ type Options = {
     input: string,
     options: { final: boolean; stage?: CallStage; turns: Turn[] },
   ) => Promise<unknown>
+  // Ask a small, fast model to make one decision. Everything works without an answer.
+  ask?: AskHelper
   outputTokens?: number
   check: Check
   // False for workspace projects, whose servers cannot be checked by bundling.
@@ -206,6 +216,18 @@ export async function runAgent(o: Options): Promise<Result> {
     errors = [{ message: o.resumeErrors }]
     checked = draft.version
   }
+  // Going in circles: errors that were still there after a fix, or steps that keep looking at a failing
+  // draft without changing it. Then Rally tells the model so and gets a second opinion.
+  let lastErrors = errorGroups(errors)
+  let failures = [...lastErrors.values()].map((e) => e.text)
+  let survived: string[] = []
+  let stuck = 0
+  let stuckOn = -1
+  let answered = false
+  let looked = -1
+  let opinions: HelperAnswer<'unstick'>[] = []
+  // The opinion on the draft last looked at.
+  let advice: HelperAnswer<'unstick'> | undefined
   let suggestion: string | undefined
   let builds = 0
   // What the model should do differently in its next step. Sent until a step comes back.
@@ -239,6 +261,9 @@ export async function runAgent(o: Options): Promise<Result> {
   const notes: string[] = []
   // The model's note on a finish with edits: what changed and what it left out.
   let finishNote = ''
+  // The draft when the model last called it done and it passed its checks. If work after that ends
+  // without passing them, this one is offered instead.
+  let passed: Draft | undefined
   // Set when a step repeated earlier ones without changing the draft. A second one stops the task.
   let stalled = false
   const seen = new Set<string>()
@@ -390,8 +415,16 @@ export async function runAgent(o: Options): Promise<Result> {
         (command ?? 'compile') +
         (errors.length ? ' failed: ' + errors[0].message.slice(-1500) : ' passed'),
     })
+    const found = errorGroups(errors)
+    // Fewer errors of a kind is progress, not a circle.
+    survived = [...found].flatMap(([key, { count, text }]) =>
+      count >= (lastErrors.get(key)?.count ?? Infinity) ? [text] : [],
+    )
+    lastErrors = found
+    stuck = -1
     if (!errors.length) o.activity(command ? 'Checks passed' : 'Private bundle compiled successfully')
     else {
+      failures = [...new Set([...failures, ...[...found.values()].map((e) => e.text)])].slice(-12)
       attempts++
       const first = errors[0]
       o.activity(
@@ -418,6 +451,10 @@ export async function runAgent(o: Options): Promise<Result> {
     await compile()
     if (reason && errors.length) return stopped(reason)
     ensure(!errors.length, 'Unfinished draft failed compilation. No changes applied.')
+    return offer(changes, reason)
+  }
+  // A draft that passed its checks. reason is set when the task ended before it was finished.
+  function offer(changes: Change[], reason?: string): Result {
     const paths = changes.map((c) => '\u0060' + (c.after ?? c.before)!.path + '\u0060').join(', ')
     return {
       kind: reason ? 'partial' : 'finish',
@@ -496,6 +533,67 @@ export async function runAgent(o: Options): Promise<Result> {
       throw e
     }
   }
+  // Whether the draft in hand is the one that last failed its checks.
+  const failing = () => errors.length > 0 && checked === draft.version
+  // Look at a stubborn error afresh. The helper sees the error, the files involved and what was
+  // already tried, but not the long conversation that keeps leading to the same idea.
+  async function freshLook() {
+    looked = draft.version
+    advice = undefined
+    o.activity(
+      survived.length
+        ? 'The same error survived the last fix. Taking a fresh look at it.'
+        : 'Going in circles on the same error. Taking a fresh look at it.',
+    )
+    if (!o.ask || opinions.length >= 3) return
+    const error = errors
+      .map((e) => (e.path ? `${e.path}${e.line ? ':' + e.line : ''}: ` : '') + e.message)
+      .join('\n')
+      .slice(0, 4000)
+    const sources = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
+    const named = sources.filter((f) => error.includes(f.path)).map((f) => f.path)
+    const involved = new Set([...named, ...named.flatMap((path) => importedFiles(draft.sources, path))])
+    let room = 60_000
+    const files = [...involved].flatMap((path) => {
+      const text = sources.find((f) => f.path === path)?.text.slice(0, Math.min(room, 16_000)) ?? ''
+      room -= text.length
+      return text ? [{ path, text }] : []
+    })
+    const hints = errors.flatMap((e) => importHint(e, draft.sources) ?? [])
+    const opinion = await o.ask('unstick', {
+      error,
+      hints: hints.length ? hints : undefined,
+      files,
+      paths: draft.paths.slice(0, 400),
+      failedBefore: failures.filter((text) => !error.includes(text.slice(text.indexOf(': ') + 2))),
+      tried: [
+        ...notes.slice(-6),
+        ...ran.slice(-8).map((command) => 'Ran ' + command),
+        ...opinions.map((o) => `Replaced ${o.replace} with ${o.with} in ${o.path}`),
+      ].map((text) => text.slice(0, 600)),
+    })
+    o.guard()
+    // An edit to text that is not there, or one that changes nothing, is no help.
+    const file = sources.find((f) => f.path === opinion?.path)
+    if (!opinion || !file?.text.includes(opinion.replace.trim()) || opinion.replace === opinion.with)
+      return
+    advice = { ...opinion, cause: opinion.cause.trim().slice(0, 600) }
+    opinions = [...opinions, advice]
+  }
+  // What the model is told once it goes in circles on the current error.
+  function circle() {
+    if (!failing() || looked !== draft.version) return
+    return (
+      (survived.length
+        ? 'You are going in circles. Your last fix did not remove: ' +
+          survived.slice(0, 3).join('; ') +
+          '. '
+        : 'You are going in circles. The check still fails and your last steps changed nothing. ') +
+      'What you believed about this error is wrong, so change your approach: stop inspecting, trust the text of the error and any hint in diagnostics, and make a different edit now.' +
+      (freshOpinion() ? ' secondOpinion is another look at it. Check it against the error first.' : '')
+    )
+  }
+  const freshOpinion = () => (failing() && looked === draft.version ? advice : undefined)
   const marks: Record<string, string> = {
     done: '✓',
     partly: '◐',
@@ -504,6 +602,20 @@ export async function runAgent(o: Options): Promise<Result> {
   }
   // A stopped task keeps its draft for Continue. It is not offered for review: it may not work yet.
   function stopped(reason: string): Result {
+    if (passed) {
+      const dropped = passed.version !== draft.version
+      draft = passed
+      errors = []
+      checked = draft.version
+      return {
+        ...offer(draft.changes, reason),
+        stopReason:
+          reason +
+          (dropped
+            ? ' Kept the last version that passed its checks and left out the unfinished edits after it.'
+            : ''),
+      }
+    }
     const paths = draft.changes.map((c) => '\u0060' + (c.after ?? c.before)!.path + '\u0060')
     const current = checked === draft.version
     const failure = current && errors.length ? errors[0] : undefined
@@ -604,18 +716,21 @@ export async function runAgent(o: Options): Promise<Result> {
         ? omitted + ' results did not fit in this message. Request fewer files at once.'
         : undefined,
       correction,
-      nextStep: stalled
-        ? o.plan
-          ? 'You repeated earlier steps. Use what they returned to deliver the plan or ask a necessary question.'
-          : 'You repeated earlier steps. Use what they returned. Submit the actual edits with finish or request only new information.'
-        : idle >= 2
-          ? 'Every file you asked for is already in this conversation. ' +
-            (o.plan ? 'Deliver the plan now.' : 'Make the edits now.')
-          : looks >= 5 && !o.plan
-            ? 'Your last ' +
-              looks +
-              ' steps only read or searched. If you have what you need, act now: make the edit, answer the question, or return finish if the staged work is complete.'
-            : undefined,
+      nextStep:
+        circle() ??
+        (stalled
+          ? o.plan
+            ? 'You repeated earlier steps. Use what they returned to deliver the plan or ask a necessary question.'
+            : 'You repeated earlier steps. Use what they returned. Submit the actual edits with finish or request only new information.'
+          : idle >= 2
+            ? 'Every file you asked for is already in this conversation. ' +
+              (o.plan ? 'Deliver the plan now.' : 'Make the edits now.')
+            : looks >= 5 && !o.plan
+              ? 'Your last ' +
+                looks +
+                ' steps only read or searched. If you have what you need, act now: make the edit, answer the question, or return finish if the staged work is complete.'
+              : undefined),
+      secondOpinion: freshOpinion(),
       batchTargetTokens: overflows || largeBuild ? target : undefined,
       outputCorrection: overflows
         ? 'Your last response exceeded the output limit and was discarded. None of its tools ran. Send fewer files in this step and the rest in later steps.'
@@ -650,13 +765,26 @@ export async function runAgent(o: Options): Promise<Result> {
       // Plan mode must answer once it starts repeating itself. An edit keeps its tools until the
       // last step, which has to end the task.
       const final = callsLeft === 1 || (o.plan && stalled)
+      if (stuckOn !== draft.version) {
+        stuckOn = draft.version
+        stuck = 0
+      } else if (answered) stuck++
+      answered = false
+      if (failing() && !o.plan) {
+        if (stuck >= stuckSteps)
+          return await proposal('Rally kept looking at the same error without changing the draft.')
+        if (looked !== draft.version && (survived.length || stuck >= circling || stalled))
+          await freshLook()
+      }
       const target = Math.max(
         1,
         Math.floor((o.outputTokens ?? 6000) * ([0.5, 0.28, 0.14][overflows] ?? 0.14)),
       )
       const diagnostics =
         checked === draft.version
-          ? errors.map((error) => {
+          ? errors.map((found) => {
+              const hint = importHint(found, draft.sources)
+              const error = hint ? { ...found, hint } : found
               if (!error.path || !error.line) return error
               const file = draft.sources.find((f) => f.path === error.path)
               const line = file?.text.split('\n')[error.line - 1]
@@ -694,7 +822,12 @@ export async function runAgent(o: Options): Promise<Result> {
       }
       const input = JSON.stringify(
         stage?.type === 'repair'
-          ? { paths: draft.paths, diagnostics, correction: groupError ?? replyProblem }
+          ? {
+              paths: draft.paths,
+              diagnostics,
+              secondOpinion: freshOpinion(),
+              correction: groupError ?? replyProblem,
+            }
           : stage
             ? {
                 request: brief,
@@ -810,6 +943,7 @@ export async function runAgent(o: Options): Promise<Result> {
         throw problem
       }
       unusable = 0
+      answered = true
       replyProblem = undefined
       if (!stage) turns = [...turns, { input, step: response as object }]
       results = []
@@ -870,15 +1004,19 @@ export async function runAgent(o: Options): Promise<Result> {
         kind = 'continue'
       // An answer after edits that changed nothing may describe work that does not exist, and one
       // that only announces edits has not made them.
-      if (
-        kind === 'answer' &&
-        (attempted || (!o.plan && announcesEdits(message))) &&
-        !askedForEdits &&
-        callsLeft > 1 &&
-        remaining
-      ) {
-        askForEdits()
-        continue
+      if (kind === 'answer' && !askedForEdits && callsLeft > 1 && remaining) {
+        // Wording varies too much for a pattern to catch every reply that stops partway.
+        const unfinished =
+          attempted ||
+          (!o.plan &&
+            (announcesEdits(message) ||
+              (await o.ask?.('ending', { request: brief.slice(-4000), reply: message.slice(0, 4000) }))
+                ?.outcome === 'unfinished'))
+        o.guard()
+        if (unfinished) {
+          askForEdits()
+          continue
+        }
       }
       if (kind === 'answer' || kind === 'ask' || kind === 'plan') {
         ensure(!tools.length && message.trim() && !brokenReply(message), 'Invalid assistant answer.')
@@ -1149,6 +1287,7 @@ export async function runAgent(o: Options): Promise<Result> {
       }
       await compile()
       if (errors.length) continue
+      if (o.verify !== false) passed = draft.fork()
       // New files compile on their own even when nothing uses them. When the page loads none of them,
       // the feature is not visible at all, so ask once to connect it.
       const created = draft.changes.flatMap((c) =>

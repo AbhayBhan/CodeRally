@@ -1,5 +1,22 @@
 import { lineChanges } from '@rally/shared'
 
+// What to show of a failing check. Type errors are listed from the first, one short line each: a long
+// one would push out the rest, and the first is often what causes them. Other tools print the
+// failure last.
+export function failureText(output: string, limit = 1900) {
+  const errors = output
+    .split('\n')
+    .filter((line) => /\): error TS\d+: /.test(line))
+    .map((line) => line.trim().slice(0, 300))
+  if (!errors.length) return output.slice(-limit)
+  let text = ''
+  for (const [i, line] of errors.entries()) {
+    if (text.length + line.length > limit - 40) return text + `${errors.length - i} more type errors`
+    text += line + '\n'
+  }
+  return text.trimEnd()
+}
+
 // A passing `npm test` can run nothing: Vitest with --passWithNoTests, or node --test without files.
 export function ranNoTests(output: string) {
   const text = output.replace(/\x1b\[[0-9;]*m/g, '')
