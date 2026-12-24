@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { register } from './accounts'
 
-// Billable: one short Azure chat reply. Needs `npm run local:workspaces` with Docker.
+// Billable: one short chat reply. Needs `npm run local:workspaces` with Docker.
 test.skip(
   process.env.E2E_LOCAL !== '1' || process.env.E2E_WORKSPACE !== '1' || process.env.E2E_LIVE_AI !== '1',
   'Set E2E_LOCAL=1, E2E_WORKSPACE=1 and E2E_LIVE_AI=1',

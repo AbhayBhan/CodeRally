@@ -12,7 +12,7 @@ export { redact, secretList, type Secret } from '../utils/sealed.ts'
 const key =
   env.SECRETS_KEY ??
   (local
-    ? Buffer.from(hkdfSync('sha256', env.AZURE_OPENAI_KEY, 'code-rally', 'local project secrets', 32))
+    ? Buffer.from(hkdfSync('sha256', env.MONGODB_URI, 'code-rally', 'local project secrets', 32))
     : undefined)
 const unavailable = 'Secrets are unavailable. Set SECRETS_KEY on the server.'
 

@@ -56,7 +56,7 @@ export class Live extends ConnectedLive {
     }
     this.patch({
       peer: 'local',
-      models: ['gpt-5.4-mini'],
+      models: ['qwen3-coder-next', 'qwen3-coder-30b', 'devstral-2'],
       status: 'Saved',
       project: {
         id: this.id,

@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { inverse, reconcile, type Post, type Source, type Change } from '@rally/shared'
 import { runAgent } from '../../backend/src/agent/orchestrator.ts'
 import { BadReply } from '../../backend/src/agent/budget.ts'
+import { announcesEdits, unconnected } from '../../backend/src/agent/heuristics.ts'
 import { applyChecked } from '../../backend/src/agent/apply.ts'
 import { fingerprint } from '../../backend/src/agent/compile.ts'
 import { materialize } from '../../backend/src/agent/tree.ts'
@@ -35,6 +36,8 @@ const edit = {
   match: 'Hello, Rally.',
   text: 'Updated title',
 }
+// Makes the page load a new file.
+const connect = (file: string) => ({ ...edit, match: 'import', text: `import '${file}'\nimport` })
 const step = (kind: string, tools: unknown[] = [], message = '', suggestion = '') => ({
   kind,
   tools,
@@ -1821,7 +1824,8 @@ test('a long task condenses into a new conversation that opens with its current 
 
 test('a long task on a small context window condenses before a request stops fitting', async () => {
   const { fitRequest } = await import('../../backend/src/agent/budget.ts')
-  const { agentRequest } = await import('../../backend/src/agent/azure.ts')
+  const { stepRequest } = await import('../../backend/src/agent/bedrock.ts')
+  const { catalogue } = await import('../../backend/src/agent/models.ts')
   const { instructions } = await import('../../backend/src/agent/instructions.ts')
   // A 131k window that also has to hold the project files and a 32k reply.
   const window = Math.floor(131_072 * 0.95)
@@ -1842,24 +1846,17 @@ test('a long task on a small context window condenses before a request stops fit
       fitRequest(
         input,
         (value, past) =>
-          agentRequest(
-            'https://example.test',
-            'small-model',
-            instructions(false, final),
-            value,
-            output,
-            {
-              final,
-              turns: past,
-            },
-          ),
+          stepRequest(catalogue['qwen3-coder-next'], instructions(false, final), value, output, {
+            final,
+            turns: past,
+          }),
         10_000_000,
         output,
         window,
         turns,
       )
       if (n && !turns.length) restarts++
-      if (++n === 16) return step('finish', [], 'Added the modules.')
+      if (++n === 16) return step('finish', [connect('./part1')], 'Added the modules.')
       return step(
         'continue',
         [{ tool: 'create_file', path: `src/part${n}.ts`, text: `// part ${n}\n`.repeat(900) }],
@@ -1868,7 +1865,7 @@ test('a long task on a small context window condenses before a request stops fit
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.equal(result.changes?.length, 15)
+  assert.equal(result.changes?.length, 16)
   assert.ok(restarts > 0 && restarts < 8, String(restarts))
 })
 
@@ -1886,14 +1883,14 @@ test('the output limit asks for smaller batches and resets once a step fits', as
       targets.push(state.batchTargetTokens)
       // Overflows spread over one long task never end it.
       if ([1, 3, 4, 6].includes(++n)) throw new OutputLimit()
-      if (n === 8) return step('finish', [], 'Added the modules.')
+      if (n === 8) return step('finish', [connect('./m2')], 'Added the modules.')
       return step('continue', [
         { tool: 'create_file', path: `src/m${n}.ts`, text: `export const m${n} = 1` },
       ])
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.equal(result.changes?.length, 3)
+  assert.equal(result.changes?.length, 4)
   assert.deepEqual(targets, [undefined, 8960, undefined, 8960, 4480, undefined, 8960, undefined])
 })
 
@@ -2579,4 +2576,105 @@ test('rereading a file the task already changed brings a reminder to act, until 
   assert.deepEqual(reminders.slice(0, 6), Array(6).fill(undefined))
   assert.match(reminders[6]!, /only read or searched.*answer the question/)
   assert.equal(reminders[8], undefined)
+})
+
+test('an answer that only announces edits is asked for them once', async () => {
+  const inputs: string[] = []
+  const result = await runAgent({
+    ...options,
+    check: async () => [],
+    async call(input) {
+      inputs.push(input)
+      return inputs.length === 1
+        ? step('answer', [], "I'll build this in a few steps with a header and a grid.")
+        : step('finish', [edit], 'Changed the heading.')
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.match(inputs[1], /no file has changed/)
+  for (const text of [
+    'The build runs in a private copy. You can change the color in src/style.css.',
+    "The header is fixed. If you want, I'll add a second row.",
+    'I will explain how the grid works.',
+  ])
+    assert.equal(announcesEdits(text), false, text)
+  for (const text of [
+    'Okay, I will now implement the board.',
+    'Card counts exist.\n\nLet me add labels.',
+  ])
+    assert.equal(announcesEdits(text), true, text)
+})
+
+test('a question that only announces a fix keeps the draft and asks for the edits', async () => {
+  let calls = 0
+  const result = await runAgent({
+    ...options,
+    check: async () => [],
+    async call() {
+      calls++
+      if (calls === 1) return step('continue', [edit], 'Changed the heading.')
+      if (calls === 2) return step('ask', [], 'There is a syntax error in App.tsx. Let me fix it.')
+      return step('finish', [{ tool: 'write_file', path: 'src/style.css', text: 'body{margin:0}' }])
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.length, 2)
+})
+
+test('work without its notes is kept, while a question without its text is asked again', async () => {
+  let calls = 0
+  const result = await runAgent({
+    ...options,
+    check: async () => [],
+    async call(input) {
+      calls++
+      if (calls === 1) return { kind: 'ask', tools: [] }
+      assert.match(input, /could not be used/)
+      return { kind: 'finish', tools: [edit] }
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.length, 1)
+})
+
+test('new files the page never loads go back once to be connected', async () => {
+  const inputs: string[] = [],
+    events: string[] = []
+  const result = await runAgent({
+    ...options,
+    activity: (text) => events.push(text),
+    check: async () => [],
+    async call(input) {
+      inputs.push(input)
+      return inputs.length === 1
+        ? step(
+            'finish',
+            [
+              {
+                tool: 'create_file',
+                path: 'src/Board.tsx',
+                text: "import { list } from './board/data'\n",
+              },
+              { tool: 'create_file', path: 'src/board/data.ts', text: 'export const list = []\n' },
+            ],
+            'Built the board.',
+          )
+        : step('finish', [{ ...edit, text: 'Board' }, connect('./Board')], 'Connected the board.')
+    },
+  })
+  assert.match(inputs[1], /never loads these new files.*src\/Board\.tsx, src\/board\/data\.ts/)
+  assert.ok(events.includes('The page does not use the new files yet. Asking Rally to connect them.'))
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(
+    unconnected(
+      [
+        ...base,
+        { id: 'a', folder: false, path: 'src/a.css', text: '' },
+        { id: 'b', folder: false, path: 'src/a.test.ts', text: '' },
+      ],
+      ['src/a.css', 'src/a.test.ts', 'src/style.css'],
+    ),
+    ['src/a.css'],
+  )
 })

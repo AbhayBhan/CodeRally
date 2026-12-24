@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { agentRequest, keepOutput, readAzureStream, responsesUrl } from '../agent/azure.ts'
+import { sendStep, stepRequest, Throttled } from '../agent/bedrock.ts'
+import { catalogue, titleModel } from '../agent/models.ts'
 import {
   ensure,
   isWorkspaceProject,
@@ -32,84 +33,15 @@ import {
   ranNoTests,
 } from '../agent/test-output.ts'
 import { contextWindow, env, models } from '../config.ts'
-import { transaction } from '../repository/database.ts'
-import { accounts, history, posts, usage } from '../repository/collections.ts'
+import { history, posts } from '../repository/collections.ts'
+import { reserve, TokenAllowance } from './allowance.ts'
 import type { Room } from './room.ts'
 
 type Request = Extract<Action, { type: 'send' }>
 // Waiting out throttling is cheaper than losing a task's draft. The task deadline still applies.
 const maxRateLimitRetries = 8
 const queues = new Map(models.map((model) => [model, new ModelQueue(env.AI_REQUEST_GAP_MS)]))
-// Tokens per minute each deployment allows, from Azure's response headers.
-const tokenLimits = new Map<string, number>()
-const perMinute = (model: string) => {
-  const limit = tokenLimits.get(model)
-  return limit ? model + ' allows ' + limit.toLocaleString('en-US') + ' tokens a minute on Azure' : ''
-}
-
-function retryDelay(headers: Headers) {
-  const milliseconds = headers.get('retry-after-ms') ?? headers.get('x-ms-retry-after-ms')
-  const retryAfter = headers.get('retry-after')?.trim()
-  const waits: number[] = []
-  if (milliseconds?.trim() && Number.isFinite(Number(milliseconds)) && Number(milliseconds) >= 0)
-    waits.push(Number(milliseconds))
-  if (retryAfter) {
-    const ms = Number.isFinite(Number(retryAfter))
-      ? Number(retryAfter) * 1000
-      : Date.parse(retryAfter) - Date.now()
-    if (Number.isFinite(ms) && ms >= 0) waits.push(ms)
-  }
-  return waits.length ? Math.max(1000, ...waits) : 60000
-}
-
 let active = 0
-class TokenAllowance extends BudgetLimit {
-  constructor(
-    readonly remaining: number,
-    requested: number,
-    shared: boolean,
-  ) {
-    super(
-      (shared ? 'The shared daily AI allowance' : 'Your daily AI allowance') +
-        ' has ' +
-        remaining.toLocaleString('en-US') +
-        ' tokens left. Rally estimated ' +
-        requested.toLocaleString('en-US') +
-        ' tokens for this step. The allowance resets at 00:00 UTC.',
-      429,
-    )
-  }
-}
-
-async function reserve(user: string, cost: number, first: boolean) {
-  const day = new Date().toISOString().slice(0, 10)
-  const keys = [day + ':' + user, day + ':global']
-  await transaction(async (session) => {
-    const exempt = await accounts.findOne(
-      { id: user, aiAllowanceExempt: true },
-      { session, projection: { _id: 1 } },
-    )
-    for (const [i, _id] of keys.entries()) {
-      const row = await usage.findOneAndUpdate(
-        { _id },
-        { $inc: { requests: first ? 1 : 0, tokens: cost } },
-        { session, upsert: true, returnDocument: 'after' },
-      )
-      ensure(row, 'Could not reserve the AI allowance.')
-      if (!i && exempt) continue
-      const cap = i ? env.AI_GLOBAL_TOKENS : env.AI_USER_TOKENS
-      if (!i && row.requests > env.AI_USER_REQUESTS)
-        throw new BudgetLimit('Your daily AI request limit is reached. It resets at 00:00 UTC.', 429)
-      if (row.tokens > cap) throw new TokenAllowance(Math.max(0, cap - (row.tokens - cost)), cost, !!i)
-      if (row.tokens > cap * 0.85)
-        console.warn(JSON.stringify({ event: 'ai_allowance_high', scope: i ? 'global' : 'user' }))
-    }
-  })
-  return async (actual: number) =>
-    transaction((session) =>
-      usage.updateMany({ _id: { $in: keys } }, { $inc: { tokens: actual - cost } }, { session }),
-    )
-}
 // Conversations being named now, so two quick first messages name it once.
 const naming = new Set<string>()
 // Name a new conversation from its first message with a small internal call counted in the person's
@@ -121,42 +53,32 @@ async function nameThread(r: Room, thread: string, prompt: string, user: User) {
     let title = fallbackTitle(prompt)
     if (!env.AI_PAUSED)
       try {
-        const settle = await reserve(user.id, 1200, false)
+        const settle = await reserve(user.id, titleModel, 3000, false)
         let used = 0
         try {
-          const res = await fetch(responsesUrl(env.AZURE_OPENAI_ENDPOINT), {
-            method: 'POST',
-            redirect: 'error',
-            signal: AbortSignal.timeout(20000),
-            headers: { 'api-key': env.AZURE_OPENAI_KEY, 'content-type': 'application/json' },
-            body: JSON.stringify({
-              model: models[0],
-              store: false,
-              max_output_tokens: 200,
-              instructions:
-                'Name a conversation from its first message. Reply with only a title of 2 to 6 words in the message language, without quotes or a final full stop.',
-              input: prompt.slice(0, 2000),
-            }),
-          })
-          const body = (await res.json()) as {
-            output?: { type: string; content?: { type: string; text?: string }[] }[]
-            usage?: { total_tokens?: number }
-          }
-          used = body.usage?.total_tokens ?? 0
-          const text = body.output
-            ?.flatMap((item) => item.content ?? [])
-            .find((part) => part.type === 'output_text')?.text
-          const named = cleanTitle(text ?? '')
-          if (named) title = named
-          else
-            console.warn(
-              JSON.stringify({ event: 'thread_title', status: res.status, used, fallback: true }),
-            )
+          const stage = { type: 'title' } as const
+          const request = stepRequest(
+            catalogue[titleModel],
+            stageInstructions(stage),
+            JSON.stringify({ message: prompt.slice(0, 2000) }),
+            1000,
+            { stage },
+          )
+          const reply = await sendStep(
+            JSON.stringify(request.body),
+            {
+              region: env.BEDROCK_REGION,
+              key: env.BEDROCK_API_KEY,
+              signal: AbortSignal.timeout(20000),
+            },
+            { text() {}, usage: (u) => (used = u.total) },
+          )
+          title = cleanTitle(String(JSON.parse(reply).title ?? '')) || title
         } finally {
           await settle(used)
         }
       } catch (e) {
-        console.warn(JSON.stringify({ event: 'thread_title', error: (e as Error).message }))
+        console.warn(JSON.stringify({ event: 'thread_title', error: (e as Error).name }))
       }
     await r.run(async () => {
       if (r.deleted || !r.data.threads.find((t) => t.id === thread)?.auto) return
@@ -344,6 +266,7 @@ async function execute(
   // Each request may use the model's context window, optionally capped to bound spend.
   const window = contextWindow(model)
   const queue = queues.get(model)!
+  const outputTokens = Math.min(env.AI_OUTPUT_TOKENS, catalogue[model].output)
   const contextLimit = Math.floor(Math.min(window, env.AI_CONTEXT_TOKENS ?? window) * 0.95)
   const deadline = start + env.AI_TASK_SECONDS * 1000
   let rateLimitRetries = 0
@@ -498,7 +421,7 @@ async function execute(
       scope: post.scope!,
       context,
       calls: env.AI_TASK_CALLS,
-      outputTokens: env.AI_OUTPUT_TOKENS,
+      outputTokens,
       tools: env.AI_TASK_TOOLS,
       repairs: env.AI_REPAIRS,
       guard,
@@ -514,8 +437,7 @@ async function execute(
           : undefined,
       async call(input, { final, stage, turns }) {
         // A repair only returns small literal edits, after some reasoning.
-        const output =
-          stage?.type === 'repair' ? Math.min(env.AI_OUTPUT_TOKENS, 8000) : env.AI_OUTPUT_TOKENS
+        const output = stage?.type === 'repair' ? Math.min(outputTokens, 8000) : outputTokens
         const retryEdit = !!context.retry?.editGoal
         const system = stage
           ? stageInstructions(stage, workspace)
@@ -525,13 +447,12 @@ async function execute(
           fitRequest(
             input,
             (value, past) =>
-              agentRequest(env.AZURE_OPENAI_ENDPOINT, model, system, value, output, {
+              stepRequest(catalogue[model], system, value, output, {
                 plan,
                 final,
                 retryEdit,
                 stage,
                 turns: past,
-                effort: env.AI_REASONING_EFFORT,
               }),
             available,
             output,
@@ -541,7 +462,6 @@ async function execute(
         let fitted = fit(taskRemaining)
         let inputTokens: number | undefined, cachedTokens: number | undefined
         let settle: Awaited<ReturnType<typeof reserve>> | undefined
-        let returned: unknown[] | undefined
         let submitted = false,
           actual: number | undefined
         try {
@@ -553,7 +473,7 @@ async function execute(
               const retrying = !!settle
               if (!settle) {
                 try {
-                  settle = await reserve(post.actor.id, fitted.cost, !post.calls)
+                  settle = await reserve(post.actor.id, model, fitted.cost, !post.calls)
                 } catch (error) {
                   if (!(error instanceof TokenAllowance)) throw error
                   // No request was sent. Drop optional context before making a smaller reservation.
@@ -562,7 +482,7 @@ async function execute(
                   } catch (fitError) {
                     throw fitError instanceof BudgetLimit ? error : fitError
                   }
-                  settle = await reserve(post.actor.id, fitted.cost, !post.calls)
+                  settle = await reserve(post.actor.id, model, fitted.cost, !post.calls)
                 }
               }
               guard()
@@ -570,87 +490,62 @@ async function execute(
               if (retrying) post.retries = (post.retries ?? 0) + 1
               // An interrupted request may have already reached the provider.
               submitted = true
-              const { request: req, body } = fitted
+              const { body } = fitted
               progress({ phase: 'thinking' })
               // Drop text streamed by an earlier step or a reply that broke off, so it never repeats.
               if (post.reply) {
                 post.reply = ''
                 r.broadcast({ type: 'post', post })
               }
-              const response = await fetch(req.url, {
-                method: 'POST',
-                redirect: 'error',
-                headers: { 'api-key': env.AZURE_OPENAI_KEY, 'content-type': 'application/json' },
-                body,
-                signal,
-              })
-              submitted = response.ok
-              const limit = Number(response.headers.get('x-ratelimit-limit-tokens'))
-              if (limit > 0) tokenLimits.set(model, limit)
-              if (response.status === 429) {
-                const wait = Math.max(env.AI_REQUEST_GAP_MS, retryDelay(response.headers))
+              try {
+                return await sendStep(
+                  body,
+                  { region: env.BEDROCK_REGION, key: env.BEDROCK_API_KEY, signal },
+                  {
+                    text(delta) {
+                      guard()
+                      post.reply += delta
+                      r.broadcast({ type: 'delta', id: post.id, delta })
+                    },
+                    writing(path) {
+                      if (post.progress?.path !== path) progress({ phase: 'writing', path })
+                    },
+                    usage(u) {
+                      actual = u.total
+                      inputTokens = u.input
+                      cachedTokens = u.cached
+                    },
+                    refused() {
+                      submitted = false
+                    },
+                  },
+                )
+              } catch (e) {
+                if (e instanceof BadReply && !submitted) queue.cooldown(5000)
+                if (!(e instanceof Throttled)) throw e
+                // Bedrock often names no wait, so back off from 5 seconds to a minute.
+                const wait = Math.max(
+                  env.AI_REQUEST_GAP_MS,
+                  e.wait ?? Math.min(60_000, 5000 * 2 ** rateLimitRetries),
+                )
                 queue.cooldown(wait)
-                await response.body?.cancel().catch(() => {})
                 if (rateLimitRetries >= maxRateLimitRetries || wait >= deadline - Date.now())
                   throw new BudgetLimit(
-                    'Model quota reached' +
-                      (perMinute(model)
-                        ? ': ' + perMinute(model) + '. Choose a faster model or raise its limit in Azure'
-                        : '') +
-                      '. Retry in ' +
+                    'Amazon Bedrock is limiting this model. Choose another model or retry in ' +
                       Math.ceil(wait / 1000) +
                       ' seconds.',
                   )
                 rateLimitRetries++
                 progress()
-                activity(
-                  'Model rate limited' +
-                    (perMinute(model) ? ' · ' + perMinute(model) : '') +
-                    ' · Retry ' +
-                    rateLimitRetries +
-                    ' of ' +
-                    maxRateLimitRetries,
-                )
-                return
+                activity('Model rate limited · Retry ' + rateLimitRetries + ' of ' + maxRateLimitRetries)
               }
-              if (response.status >= 500) {
-                queue.cooldown(5000)
-                throw new BadReply('the model service had an error')
-              }
-              ensure(response.ok && response.body, 'The model is unavailable. Try again later.')
-              const result = await readAzureStream(
-                response.body,
-                {
-                  text(delta) {
-                    guard()
-                    post.reply += delta
-                    r.broadcast({ type: 'delta', id: post.id, delta })
-                  },
-                  writing(path) {
-                    if (post.progress?.path !== path) progress({ phase: 'writing', path })
-                  },
-                  usage(u) {
-                    actual = u.total
-                    inputTokens = u.input
-                    cachedTokens = u.cached
-                  },
-                  output(items) {
-                    returned = items
-                  },
-                },
-                req.structured,
-              )
-              return result
             })
             if (raw === undefined) continue
-            let step: unknown
             try {
-              step = JSON.parse(raw)
+              return JSON.parse(raw)
             } catch {
               throw new BadReply('it was not valid JSON')
             }
-            if (returned && step && typeof step === 'object') keepOutput(step, returned)
-            return step
           }
         } finally {
           progress()
@@ -666,6 +561,7 @@ async function execute(
               parts: contextParts(system, fittedInput, used, fittedTurns),
             }
           if (actual !== undefined || !submitted) await settle?.(actual ?? 0)
+          void r.showUsage().catch(logFault)
         }
       },
     })

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { register } from './accounts'
 
-// Billable: two or three short Azure tasks. Runs in two phases around a server restart, so a task
+// Billable: two or three short AI tasks. Runs in two phases around a server restart, so a task
 // reliably stops with a draft and is then continued under normal limits:
 //   AI_TASK_SECONDS=35 npm run local:workspaces
 //   E2E_CONTINUE=stop E2E_LOCAL=1 E2E_WORKSPACE=1 E2E_LIVE_AI=1 npm run test:e2e -- continue-ai.spec.ts

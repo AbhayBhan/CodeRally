@@ -9,9 +9,7 @@ Object.assign(process.env, {
   PREVIEW_ORIGIN: 'http://localhost:5174',
   COMPILER_URL: 'http://localhost:4000',
   MONGODB_URI: 'mongodb://127.0.0.1:27017',
-  AZURE_OPENAI_ENDPOINT: 'https://example.invalid',
-  AZURE_OPENAI_KEY: 'test',
-  AZURE_OPENAI_DEPLOYMENT: 'test',
+  BEDROCK_API_KEY: 'test',
   APPLICATIONINSIGHTS_CONNECTION_STRING: '',
 })
 const { accounts, companies, companyInvites } =

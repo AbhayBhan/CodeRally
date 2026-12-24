@@ -7,7 +7,7 @@ type Task = {
   activity: (text: string) => void
 }
 
-// One queue per Azure deployment. Keep the slot through the entire stream,
+// One queue per model. Keep the slot through the entire stream,
 // then give the next waiting chat a turn before this chat can request more.
 export class ModelQueue {
   private busy = false

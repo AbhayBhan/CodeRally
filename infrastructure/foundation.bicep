@@ -2,14 +2,6 @@
 param stage string
 param location string = resourceGroup().location
 param previewLocation string = 'westus2'
-param modelLocation string = location
-param modelName string
-param modelVersion string
-param deploymentName string
-param deploymentSku string = 'GlobalStandard'
-param modelCapacity int
-param alertEmail string
-param dailyTokenAlert int
 
 var suffix = uniqueString(resourceGroup().id, stage)
 var prefix = 'rally-${stage}'
@@ -102,75 +94,8 @@ resource shell 'Microsoft.Web/staticSites@2023-12-01' = {
   allowConfigFileUpdates: true
  }
 }
-resource model 'Microsoft.CognitiveServices/accounts@2024-10-01' = {
- name: '${prefix}-${suffix}'
- location: modelLocation
- kind: 'OpenAI'
- sku: { name: 'S0' }
- properties: {
-  customSubDomainName: '${prefix}-${suffix}'
-  publicNetworkAccess: 'Enabled'
- }
-}
-resource deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
- parent: model
- name: deploymentName
- sku: {
-  name: deploymentSku
-  capacity: modelCapacity
- }
- properties: {
-  model: {
-   format: 'OpenAI'
-   name: modelName
-   version: modelVersion
-  }
- }
-}
-resource contact 'Microsoft.Insights/actionGroups@2023-01-01' = {
- name: '${prefix}-operators'
- location: 'global'
- properties: {
-  groupShortName: 'cr-${stage}'
-  enabled: true
-  emailReceivers: [
-   {
-    name: 'Operator'
-    emailAddress: alertEmail
-   }
-  ]
- }
-}
-resource alert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
- name: '${prefix}-token-usage'
- location: 'global'
- properties: {
-  description: 'High rolling 24 hour Azure OpenAI usage'
-  severity: 2
-  enabled: true
-  scopes: [model.id]
-  evaluationFrequency: 'PT1H'
-  windowSize: 'P1D'
-  criteria: {
-   'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
-   allOf: [
-    {
-     criterionType: 'StaticThresholdCriterion'
-     name: 'TotalTokens'
-     metricNamespace: 'Microsoft.CognitiveServices/accounts'
-     metricName: 'TokenTransaction'
-     operator: 'GreaterThan'
-     threshold: dailyTokenAlert
-     timeAggregation: 'Total'
-    }
-   ]
-  }
-  actions: [{ actionGroupId: contact.id }]
- }
-}
 output registryHost string = registry.properties.loginServer
 output vaultName string = vault.name
-output modelEndpoint string = model.properties.endpoint
 output previewOrigin string = 'https://${shell.properties.defaultHostname}'
 output appOrigin string = 'https://${prefix}.${environment.properties.defaultDomain}'
 

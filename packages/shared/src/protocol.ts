@@ -4,6 +4,7 @@ import { id, name, path } from './validation.ts'
 import { role } from './accounts.ts'
 import type { Change, History, Project, Runtime } from './project.ts'
 import type { Post, Progress } from './posts.ts'
+import type { DailyUsage } from './models.ts'
 
 // Messages between the browser and the server: live events and project actions.
 const short = z.string().max(6000)
@@ -28,6 +29,7 @@ export type ServerEvent =
       type: 'init'
       models: string[]
       windows?: Record<string, number>
+      usage?: DailyUsage
       project: Project
       peer: string
       docs: Record<string, string>
@@ -41,6 +43,7 @@ export type ServerEvent =
   | { type: 'post'; post: Post }
   | { type: 'delta'; id: string; delta: string }
   | { type: 'progress'; id: string; progress?: Progress }
+  | { type: 'usage'; usage: DailyUsage }
   | { type: 'runtime'; runtime: Runtime }
   | { type: 'error'; message: string; nonce?: string }
 

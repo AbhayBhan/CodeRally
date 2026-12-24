@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { register } from './accounts'
 
-// Billable: two short Azure chat replies. Needs npm run local.
+// Billable: two short chat replies. Needs npm run local.
 test.skip(
   process.env.E2E_LOCAL !== '1' || process.env.E2E_LIVE_AI !== '1',
   'Set E2E_LOCAL=1 and E2E_LIVE_AI=1',

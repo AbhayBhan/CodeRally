@@ -12,6 +12,7 @@ import {
   type Project,
   type Reply,
   type Runtime,
+  type DailyUsage,
   type ServerEvent,
   type User,
 } from '@rally/shared'
@@ -21,6 +22,7 @@ type Pending = { file: string; path: string; nonce: string; update: string; text
 type State = {
   models: string[]
   windows: Record<string, number>
+  usage?: DailyUsage
   project?: Project
   peer?: string
   people: Presence[]
@@ -219,6 +221,7 @@ export class Live {
         this.patch({
           models: e.models ?? [],
           windows: e.windows ?? {},
+          usage: e.usage,
           project: e.project,
           peer: e.peer,
           posts: e.posts,
@@ -246,6 +249,9 @@ export class Live {
         })
         break
       }
+      case 'usage':
+        this.patch({ usage: e.usage })
+        break
       case 'runtime':
         this.patch({ runtime: e.runtime })
         break

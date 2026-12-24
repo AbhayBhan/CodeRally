@@ -14,7 +14,11 @@ Return one structured step. ${
     final
       ? ''
       : 'For example, to inspect a listed file return {"kind":"continue","tools":[{"tool":"read_file","path":"src/App.tsx","start":0,"end":0}],"message":"","suggestion":""}. The server runs the tools and answers with their results. Every continue step MUST include at least one tool; a progress message alone does nothing. Batch independent tools. read_file uses inclusive lines starting at 1, use start=0,end=0 for the entire file. Search is literal. Use exact paths from paths. '
-  }Ask material questions before any edits via kind ask. For explanations use answer. For ask or answer return no tools and a Markdown message. Suggest at most one durable, explicitly user-stated project preference in suggestion (plain text, under 400 characters), otherwise use empty string. Never infer preferences from source.
+  }${
+    plan
+      ? 'Ask material questions via kind ask.'
+      : 'Settle routine details yourself, such as names, fields, layout and colors, and say what you chose. Ask, via kind ask and before any edits, only what the team alone can decide.'
+  } For explanations use answer. For ask or answer return no tools and a Markdown message. Suggest at most one durable, explicitly user-stated project preference in suggestion (plain text, under 400 characters), otherwise use empty string. Never infer preferences from source.
 ${
   plan
     ? 'PLAN mode is read only. ' +

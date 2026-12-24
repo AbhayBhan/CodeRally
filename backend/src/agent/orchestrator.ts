@@ -1,4 +1,5 @@
 import {
+  entry,
   bytes,
   ensure,
   Problem,
@@ -31,7 +32,14 @@ import {
   type CallStage,
   type Stage,
 } from './build-plan.ts'
-import { firstError, promisesMore, readsForQuestion, requestsFileRead } from './heuristics.ts'
+import {
+  announcesEdits,
+  firstError,
+  promisesMore,
+  readsForQuestion,
+  requestsFileRead,
+  unconnected,
+} from './heuristics.ts'
 
 const readTools = new Set<string>(['read_file', 'list_files', 'search_files', 'get_diff', 'read_logs'])
 const lockfile = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/
@@ -211,6 +219,7 @@ export async function runAgent(o: Options): Promise<Result> {
   let attempted = false
   // Set when a finish staged only package changes. Asked once per task.
   let askedForCode = false
+  let askedToConnect = false
   // Consecutive steps whose tools only re-read what is already in context.
   let idle = 0
   // The latest review of the draft against the request, and the items it found not done.
@@ -774,7 +783,11 @@ export async function runAgent(o: Options): Promise<Result> {
           continue
         }
       }
-      const parsed = schema.safeParse(response)
+      // Some models leave out the notes when they send work. The work itself is still complete.
+      const working = ['continue', 'finish'].includes((response as { kind?: string } | null)?.kind ?? '')
+      const parsed = schema.safeParse(
+        working ? { message: '', suggestion: '', ...(response as object) } : response,
+      )
       if (
         o.plan &&
         final &&
@@ -846,8 +859,24 @@ export async function runAgent(o: Options): Promise<Result> {
         kind = 'finish'
         if (message.trim() && !brokenReply(message)) finishNote = message.trim().slice(0, 600)
       }
-      // An answer after edits that changed nothing may describe work that does not exist.
-      if (kind === 'answer' && attempted && !askedForEdits && callsLeft > 1 && remaining) {
+      // A question that asks nothing and announces edits is a step without its tools.
+      if (
+        kind === 'ask' &&
+        !o.plan &&
+        !tools.length &&
+        !message.includes('?') &&
+        announcesEdits(message)
+      )
+        kind = 'continue'
+      // An answer after edits that changed nothing may describe work that does not exist, and one
+      // that only announces edits has not made them.
+      if (
+        kind === 'answer' &&
+        (attempted || (!o.plan && announcesEdits(message))) &&
+        !askedForEdits &&
+        callsLeft > 1 &&
+        remaining
+      ) {
         askForEdits()
         continue
       }
@@ -1120,6 +1149,29 @@ export async function runAgent(o: Options): Promise<Result> {
       }
       await compile()
       if (errors.length) continue
+      // New files compile on their own even when nothing uses them. When the page loads none of them,
+      // the feature is not visible at all, so ask once to connect it.
+      const created = draft.changes.flatMap((c) =>
+        !c.before && c.after && !c.after.folder ? [c.after.path] : [],
+      )
+      const loose = o.verify === false ? [] : unconnected(draft.sources, created)
+      if (
+        loose.length &&
+        loose.length === created.length &&
+        !askedToConnect &&
+        callsLeft > 1 &&
+        remaining
+      ) {
+        askedToConnect = true
+        correction =
+          'The draft compiles, but the page never loads these new files, because no import leads to them from ' +
+          entry +
+          ': ' +
+          loose.join(', ') +
+          '. Import and render them where they belong, usually from src/App.tsx, then finish. If the request only asked for the files, finish again without tools.'
+        o.activity('The page does not use the new files yet. Asking Rally to connect them.')
+        continue
+      }
       // Check the passing draft against the request. Items it does not implement go back to the
       // model once, and the final verdict replaces the model's own account in the reply.
       if (o.review && reviews < 2 && reviewed !== draft.version && callsLeft > 1) {

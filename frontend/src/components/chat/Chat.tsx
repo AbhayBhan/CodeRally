@@ -10,9 +10,9 @@ import {
   AtSign,
   BookOpen,
 } from 'lucide-react'
-import type { Post } from '@rally/shared'
+import { dailyLimits, modelLabel, type Post } from '@rally/shared'
 import { Icon } from '../ui/Icon'
-import { when, modelLabel } from '../../utils/format'
+import { when } from '../../utils/format'
 import type { Ask } from '../ui/AskDialog'
 import { color } from '../../utils/colors'
 import { type Live, useLive } from '../../services/live'
@@ -21,6 +21,7 @@ import type { Inspect } from '../workspace/Review'
 import { ThreadMenu } from './ThreadMenu'
 import { IconSelect } from './IconSelect'
 import { ContextMeter } from './ContextMeter'
+import { DailyLimit } from './DailyLimit'
 import { Message } from './Message'
 import { approvals, modes, sendKeys } from './options'
 
@@ -61,7 +62,7 @@ export function Chat({
   context,
   setContext,
 }: Props) {
-  const { project: p, posts, history, people, models, windows } = useLive(live)
+  const { project: p, posts, history, people, models, windows, usage } = useLive(live)
   const modelKey = 'rally/model/' + live.user.id
   const [preferredModel, setPreferredModel] = useState(() => localStorage.getItem(modelKey))
   const model = preferredModel && models.includes(preferredModel) ? preferredModel : models[0]
@@ -375,6 +376,7 @@ export function Chat({
               <p>Rally also uses project memory and relevant thread history.</p>
             </div>
           )}
+          {mode !== 'comment' && model && <DailyLimit usage={usage} model={model} />}
           <div className="composer">
             {mode !== 'comment' && (
               <div className="row context">
@@ -399,6 +401,8 @@ export function Chat({
                   parts={last?.parts}
                   spent={spent}
                   steps={steps}
+                  today={dailyLimits(usage, model ?? '', Date.now())}
+                  model={model}
                 />
                 {context.reference && (
                   <span>
@@ -471,7 +475,7 @@ export function Chat({
                 <select
                   className="model-picker"
                   aria-label="AI model"
-                  title={model}
+                  title={model && modelLabel(model)}
                   disabled={busy || models.length === 1}
                   value={model}
                   onChange={(e) => {
@@ -479,11 +483,19 @@ export function Chat({
                     localStorage.setItem(modelKey, e.target.value)
                   }}
                 >
-                  {models.map((name) => (
-                    <option key={name} value={name}>
-                      {modelLabel(name)}
-                    </option>
-                  ))}
+                  {models.map((name) => {
+                    // The notice above covers the model in use.
+                    const full =
+                      name !== model &&
+                      dailyLimits(usage, name, Date.now()).some(
+                        (l) => l.scope === 'company' && l.state === 'reached',
+                      )
+                    return (
+                      <option key={name} value={name} disabled={full}>
+                        {modelLabel(name) + (full ? ' · limit reached' : '')}
+                      </option>
+                    )
+                  })}
                 </select>
               )}
               {mode === 'comment' && (

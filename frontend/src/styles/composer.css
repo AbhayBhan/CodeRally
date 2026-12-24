@@ -63,3 +63,37 @@
   opacity: 0;
   cursor: pointer;
 }
+
+/* A daily token limit that is close or used up, above the message box. */
+.daily-limit {
+  margin-bottom: 8px;
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--u4) 40%, transparent);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--u4) 9%, var(--panel));
+  font-size: 12px;
+  text-align: left;
+}
+.daily-limit p {
+  margin: 0;
+}
+.daily-limit .limit-bar {
+  display: block;
+  height: 4px;
+  margin-top: 7px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--u4) 20%, transparent);
+}
+.daily-limit .limit-bar i {
+  display: block;
+  height: 100%;
+  background: var(--u4);
+}
+.daily-limit.reached {
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
+  background: color-mix(in srgb, var(--error) 9%, var(--panel));
+}
+.daily-limit.reached .limit-bar i {
+  background: var(--error);
+}

@@ -34,9 +34,9 @@ Code Rally is a browser workspace where a company's team builds software togethe
 | `main.ts`, `server.ts` | Start-up and shutdown; the Fastify server with security headers, origin checks and JSON errors |
 | `config.ts`, `telemetry.ts` | Validated environment settings; optional Application Insights metrics |
 | `routes/` | HTTP and WebSocket handlers only: `auth`, `company`, `projects`, `workspace` (webview, secrets, terminals) and `live` (the project connection) |
-| `services/` | Business logic: accounts, sessions, companies, project access, the in-memory project `room`, actions, builds, secrets, templates and `ai.ts`, which admits and runs Rally tasks |
+| `services/` | Business logic: accounts, sessions, companies, project access, the in-memory project `room`, actions, builds, secrets, templates and `ai.ts`, which admits and runs Rally tasks, and `allowance.ts`, the daily token limits |
 | `repository/` | MongoDB: the client, collections, transactions and the single-writer application lease |
-| `agent/` | Rally: the step loop (`orchestrator.ts`), instructions, tools and the in-memory draft, the Azure model client and request queue, context budgets, memory, draft checks, review, apply and merge |
+| `agent/` | Rally: the step loop (`orchestrator.ts`), instructions, tools and the in-memory draft, the Amazon Bedrock clients (`bedrock.ts`) and request queue, context budgets, memory, draft checks, review, apply and merge |
 | `runtime/` | Workspace containers: the Docker adapter, container spec, file sync, terminals, the webview proxy and the browser error reporter |
 | `utils/` | Small helpers: hashing, passwords, sealed secrets, Yjs documents and input validation |
 
@@ -67,7 +67,7 @@ Project owners can also invite someone to one project as an editor or viewer wit
 
 Use Node 24 with npm workspaces. Dependencies are locked in `package-lock.json`. On a clean checkout run `npm ci`. For local development copy `.env.example` to `.env` at the repository root. Keep credentials out of browser variables, build arguments, logs and source control.
 
-For local testing without Docker, set the MongoDB URI and Azure model settings, keep the loopback URLs in the example and run `npm run local`. Open [Code Rally](http://localhost:5173) and register a company, or log in. The API, compiler, editor and preview run on this computer. Project data uses the configured MongoDB cluster with `_local` appended to the database name. AI requests use the real Azure deployment and can incur charges.
+For local testing without Docker, set the MongoDB URI and a [Bedrock API key](#models), keep the loopback URLs in the example and run `npm run local`. Open [Code Rally](http://localhost:5173) and register a company, or log in. The API, compiler, editor and preview run on this computer. Project data uses the configured MongoDB cluster with `_local` appended to the database name. AI requests go to Amazon Bedrock and are billed.
 
 Accounts use an email and password, and there is no other way in. Whoever registers at `/signup` creates their own company and owns it. They invite others from the Company page with one-time links; an invited person joins that company instead of creating one. Local mode still requires the API's explicit `--local` flag and loopback origins. To test a team, use a separate browser profile or private window for each person. Browser tests register throwaway `E2E Company …` owners with `@example.com` addresses through `tests/browser/accounts.ts`.
 
@@ -108,21 +108,31 @@ The first command builds `rally-workspace:dev` from the `workspace` Dockerfile t
 - **Review first** waits for an owner or editor to apply or reject the file-by-file diff. **Auto-apply** applies a clean finish at once. Either way the change is merged onto the current files, rechecked if teammates changed them meanwhile, and recorded as one history entry that can be undone. Overlapping edits are never overwritten: the proposal shows both versions for an editor to resolve.
 - **Progress.** A running task shows what Rally is doing and for how long: thinking, writing a named file, checking the draft or running a command. Its private reasoning is not shown.
 - **Continue.** A task that stops on a limit or its deadline keeps its draft and is marked **Stopped**. **Continue**, or a message that says "continue", picks it up with the failing checks attached. A reply Rally cannot use is asked for again, up to twice in a row, before the task stops.
-- **Conversations** are listed in the picker newest first, with who is in each and where Rally is working. New conversations are named from their first message by a small call to the default model.
+- **Conversations** are listed in the picker newest first, with who is in each and where Rally is working. New conversations are named from their first message by a small call to GPT-OSS 20B.
 - **Context meter.** Shows how full the model's window was on the last task's largest request, what filled it, and the total tokens spent in the conversation.
+- **Daily limits.** From 80% of a daily token limit, a notice above the message box says whose limit it is, what is left and when it resets. A model whose own limit is used up cannot be picked until the reset. The context meter lists today's use.
 - **Project memory** holds shared guidance across conversations. Owners and editors can edit it and accept Rally's suggestions. Use `/remember text` and `/forget text` in Plan or Edit without calling AI. Do not save secrets.
 - Rally cannot restart the app or open pages itself, so check behavior in the preview after a change is applied.
 
-## Choosing a model
+## Models
 
-For multiple deployments on the same Azure resource, set the default and any additional names in `.env` and restart the API. Use the exact deployment names from Azure.
+Every model runs on Amazon Bedrock with one API key. Owners and editors pick one next to the file selector in chat.
 
-```dotenv
-AZURE_OPENAI_DEPLOYMENT=gpt-5.4-mini
-AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS=
-```
+| Name in `AI_MODELS` | Bedrock model ID from Mumbai | Price per 1M tokens in / out | Daily limit per company |
+| --- | --- | --- | --- |
+| `qwen3-coder-next` | `qwen.qwen3-coder-next` | $0.60 / $1.44 | 1M tokens |
+| `qwen3-coder-30b` | `qwen.qwen3-coder-30b-a3b-instruct` | $0.18 / $0.71 | |
+| `devstral-2` | `mistral.devstral-2-123b` | $0.48 / $2.40 | |
 
-Owners and editors can switch models next to the file selector in chat. The choice applies to the next AI message and is remembered per account in this browser. Each new reply shows which model handled it. Switching keeps the conversation and shares the same usage limits. Comments go to teammates only.
+**Company limits.** `companyTokens` in `backend/src/agent/models.ts` lists the models that each company can use for only so many tokens a day. Add a model there to limit it. The other models count only toward the daily limits for each person and the whole server.
+
+New conversations are named by `gpt-oss-20b` (`openai.gpt-oss-20b`, $0.08 / $0.35), which nobody can choose in chat.
+
+The prices are AWS's list prices for `ap-south-1` in December 2026, before tax. From Mumbai, all of them process requests inside India. IDs and context windows are in `backend/src/agent/models.ts`; a new model also needs a display name in `packages/shared/src/models.ts`.
+
+**API key.** Set `BEDROCK_API_KEY` to a long-term Amazon Bedrock API key whose IAM user may only call these models. It needs `bedrock-mantle:CallWithBearerToken` and `bedrock-mantle:CreateInference`. The account must have access to each model in Bedrock.
+
+The choice applies to the next AI message and is remembered per account in this browser. Each new reply shows which model handled it. Switching keeps the conversation and shares the same usage limits. Comments go to teammates only.
 
 | Setting | Value |
 | --- | --- |
@@ -130,13 +140,14 @@ Owners and editors can switch models next to the file selector in chat. The choi
 | `PREVIEW_ORIGIN` | Separate shell host, locally `http://127.0.0.1:5174`. Use a different hostname to isolate cookies. |
 | `COMPILER_URL`, `PORT` | Internal compiler origin, locally `http://127.0.0.1:4000`, and API port 3000. Local Vite proxies `/api` including WebSocket upgrades. |
 | `MONGODB_URI`, `MONGODB_DB` | Atlas or a transaction-capable replica set. Use a dedicated database per environment with index, transaction and GridFS access. |
-| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_KEY` | Resource base URL with or without `/openai/v1`, default deployment name and platform key. Every deployment must support the Responses API with strict function calls. Code Rally is tuned for GPT-5.4 mini. |
-| `AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS` | Optional comma-separated list of other deployments on this resource. In `apps.bicep` supply the names as the `additionalDeployments` array. |
-| `AI_USER_REQUESTS`, `AI_USER_TOKENS`, `AI_GLOBAL_TOKENS` | Daily per-account request and token allowances and global token allowance. They reset at 00:00 UTC. Operators can set `aiAllowanceExempt: true` on a single account document to bypass its personal limits. Its usage still counts toward the global allowance. |
-| `AI_OUTPUT_TOKENS`, `AI_REASONING_EFFORT` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. Reasoning effort is `none`, `low`, `medium` (default) or `high`, sent to GPT-5 deployments. GPT-5.4 mini does not reason at all unless asked. |
+| `BEDROCK_API_KEY`, `BEDROCK_REGION` | Amazon Bedrock API key and region, by default `ap-south-1`. See [Models](#models). |
+| `AI_MODELS` | Comma-separated models to offer, by default every model in the [Models](#models) table. The first is the default. |
+| `AI_USER_REQUESTS`, `AI_USER_TOKENS` | Daily limits for each person: 40 requests and 2,000,000 tokens. |
+| `AI_GLOBAL_TOKENS` | Daily token limit for the whole server, 5,000,000 by default. All daily limits reset at 00:00 UTC and count input, cached input and output alike. Operators can set `aiAllowanceExempt: true` on a single account document to lift its personal limits. The model and server limits still apply to it. |
+| `AI_OUTPUT_TOKENS` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. The Qwen3 Coder models return at most 16,000. |
 | `AI_CONCURRENCY`, `AI_PAUSED` | Simultaneous tasks across the server and an operator pause switch. Restart after changing environment settings. |
-| `AI_REQUEST_GAP_MS` | Defaults to 500 ms between the end of one model response and the next request on the same deployment. Each deployment serves one request at a time, including retries. A longer Azure cooldown takes precedence. Set to 0 to disable the extra pause. |
-| `AI_TASK_CALLS`, `AI_TASK_TOOLS`, `AI_TASK_SECONDS` | Defaults of 40 model steps, 120 tool operations and 900 seconds per task, enough to build a small app from a template. HTTP 429 responses are retried after the provider's wait, up to eight times per task, while the task has time left. |
+| `AI_REQUEST_GAP_MS` | Defaults to 500 ms between the end of one model response and the next request to the same model. Each model serves one request at a time, including retries. A longer wait after a rate limit takes precedence. Set to 0 to disable the extra pause. |
+| `AI_TASK_CALLS`, `AI_TASK_TOOLS`, `AI_TASK_SECONDS` | Defaults of 40 model steps, 120 tool operations and 900 seconds per task, enough to build a small app from a template. HTTP 429 responses are retried after the wait Bedrock names, or after 5 seconds growing to a minute, up to eight times per task, while the task has time left. |
 | `AI_TASK_TOKENS`, `AI_REPAIRS` | Defaults of 1,500,000 total tokens and three repairs. The server checks a conservative upper bound before each call, so a run can stop below the token limit. Each task counts once toward daily requests. Every model call consumes the shared token allowances. |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | Optional Application Insights export. HTTP metrics use route patterns. Build and usage events go to process logs. |
 | `RUNTIME_PROVIDER` | `none` keeps workspaces off. `docker` starts project containers through the local Docker engine. |
@@ -157,9 +168,9 @@ npm run build   # type check, then the production editor and preview builds
 
 ### Browser checks
 
-To check the composer without MongoDB or Azure, run `npm run dev -w frontend` and then `E2E_CHANNEL=chrome npm run test:e2e -- agent-ui.spec.ts`. This test uses simulated API and WebSocket responses.
+To check the composer without MongoDB or AI, run `npm run dev -w frontend` and then `E2E_CHANNEL=chrome npm run test:e2e -- agent-ui.spec.ts`. This test uses simulated API and WebSocket responses.
 
-While `npm run local` is running, execute these from another terminal. The first command uses three independent Chrome contexts. The second submits two live tasks that can each make multiple billable Azure calls on a fresh starter project, switching to the second model when available. It checks proposal review, compilation, model selection after reload and rejection of unknown models. Each walkthrough deletes its temporary project. Omit `E2E_CHANNEL=chrome` to use Playwright's installed Chromium.
+While `npm run local` is running, execute these from another terminal. The first command uses three independent Chrome contexts. The second submits two live tasks that can each make multiple billable model calls on a fresh starter project, switching to the second model when available. It checks proposal review, compilation, model selection after reload and rejection of unknown models. Each walkthrough deletes its temporary project. Omit `E2E_CHANNEL=chrome` to use Playwright's installed Chromium.
 
 ```sh
 E2E_LOCAL=1 E2E_CHANNEL=chrome npm run test:e2e -- team.spec.ts
@@ -190,10 +201,10 @@ npm run local:workspaces
 E2E_CONTINUE=continue E2E_LOCAL=1 E2E_WORKSPACE=1 E2E_LIVE_AI=1 E2E_CHANNEL=chrome npm run test:e2e -- continue-ai.spec.ts
 ```
 
-Set `E2E_AI_MODEL` to an exact deployment name to use the same model for both live edits. The following additional walkthrough makes two billable tasks on the named deployment. It checks a read-only plan, linked implementation with restricted edits, creation of a nested component and real button interactions in the preview.
+Set `E2E_AI_MODEL` to a name from [Models](#models) to use the same model for both live edits. The following additional walkthrough makes two billable tasks on that model. It checks a read-only plan, linked implementation with restricted edits, creation of a nested component and real button interactions in the preview.
 
 ```sh
-E2E_LOCAL=1 E2E_CHANNEL=chrome E2E_LIVE_AI=1 E2E_AI_MODEL=gpt-5.4-mini npm run test:e2e -- local-plan.spec.ts
+E2E_LOCAL=1 E2E_CHANNEL=chrome E2E_LIVE_AI=1 E2E_AI_MODEL=qwen3-coder-next npm run test:e2e -- local-plan.spec.ts
 ```
 
 ### Company walkthrough
@@ -208,7 +219,7 @@ Set `E2E_ORIGIN` for a deployed development environment. The walkthrough creates
 
 ## Deployment
 
-Code Rally runs on one Azure VM, `coderally` in resource group `coderally-rg` (Central India, Standard_B2ats_v2 with 1 GB of memory and 4 GB of swap). Caddy serves HTTPS and renews certificates. MongoDB stays on Atlas and the models on Azure OpenAI. The files are in `infrastructure/vm/`.
+Code Rally runs on one Azure VM, `coderally` in resource group `coderally-rg` (Central India, Standard_B2ats_v2 with 1 GB of memory and 4 GB of swap). Caddy serves HTTPS and renews certificates. MongoDB stays on Atlas and the models on Amazon Bedrock. The files are in `infrastructure/vm/`.
 
 | Host | Serves |
 | --- | --- |
@@ -274,18 +285,18 @@ Also run cancellation, revision requests, undo after a later edit, a service res
 - The application uses one leased writer and a serial queue per project. Membership changes close removed connections and abort ineligible AI jobs. A new Container Apps revision fences the old writer. Validate failover and rollback before production.
 - The preview entry is `src/main.tsx`, mounted at `#root`. Supported imports include React and React DOM 19.2.3, `react-dom/client`, `react/jsx-runtime`, relative TS, TSX, JS, JSX, JSON, CSS, SVG and TXT. Source is LF text. React · instant projects cannot add dependencies or plugins. Workspace projects use `package.json` and run any toolchain.
 - Limits are 600 files and folders, 1 MB per file, 4 MB of project text and 5 MB per compiled artifact. The compiler accepts two jobs per replica with a ten-second child deadline. Previous artifacts become eligible for cleanup after an hour. Deleting a project immediately removes application access.
-- Every request carries the conversation first, so Azure can cache it, then the project files, recent changes and project memory, sized to the model's context window: 400k tokens for GPT-5.4 mini, configurable with `AI_CONTEXT_WINDOWS` and capped per request with `AI_CONTEXT_TOKENS`. Within a task, every step continues the same conversation, so the model sees its own earlier steps. Each earlier task brings a short log: notes, tool calls, command output and checks, without the file text it read. Project files use at most half of a request and a task's own tool results a quarter. Lockfiles stay out, and very large projects send the files named in the request first. When a request would not fit, the oldest working logs go first, then the oldest turns. Each reply shows the context it used, and the composer shows a meter for the current conversation. Keep secrets out of project files. A draft can change up to 24 files. A complete proposal commits atomically. Any conflict holds the set for review.
+- Every request carries the conversation first, so Bedrock can cache it, then the project files, recent changes and project memory, sized to the model's context window: 256k tokens for every model people can choose, configurable with `AI_CONTEXT_WINDOWS` and capped per request with `AI_CONTEXT_TOKENS`. Within a task, every step continues the same conversation, so the model sees its own earlier steps. Each earlier task brings a short log: notes, tool calls, command output and checks, without the file text it read. Project files use at most half of a request and a task's own tool results a quarter. Lockfiles stay out, and very large projects send the files named in the request first. When a request would not fit, the oldest working logs go first, then the oldest turns. Each reply shows the context it used, and the composer shows a meter for the current conversation. Keep secrets out of project files. A draft can change up to 24 files. A complete proposal commits atomically. Any conflict holds the set for review.
 - History stores before and after text for each saved change. Benchmark storage and set retention and backup policies before operating at scale.
 
 ## Azure
 
 Use separate resource groups and settings for development and production. Validate Bicep, permissions, quotas, regional support, alert metric availability, HTTPS routing and projected spend before provisioning.
 
-1. `infrastructure/foundation.bicep` defines Log Analytics, Application Insights, a Container Apps environment, Container Registry, separate pull and application identities, Key Vault and its read role, Static Web Apps, Azure OpenAI with a model deployment, and an operator usage alert. Select the model version, SKU, region and capacity after checking availability.
-2. Configure Atlas on Azure separately. Verify Atlas networking, backups and restores. Put the URI and model key in the environment's vault as `mongo-uri` and `model-key`.
+1. `infrastructure/foundation.bicep` defines Log Analytics, Application Insights, a Container Apps environment, Container Registry, separate pull and application identities, Key Vault and its read role, and Static Web Apps. The models run on Amazon Bedrock, outside these templates.
+2. Configure Atlas on Azure separately. Verify Atlas networking, backups and restores. Put the URI and the Bedrock API key in the environment's vault as `mongo-uri` and `model-key`.
 3. Build the `app` and `compiler` Docker targets from the repository root in a trusted pipeline. Push images to the `registryHost` output with a separate publishing principal. Supply full references pinned by digest to `infrastructure/apps.bicep`. Both services use a pull-only identity scoped to this registry. The compiler has internal ingress and receives no application identity or application secrets.
 4. Use the foundation's `appOrigin` output for `APP_ORIGIN` and `VITE_APP_ORIGIN`. Build the preview workspace and publish only `preview/dist` including its generated header configuration to the separate static site. The API image includes the compiled editor. Keep one warm application replica.
-5. Run the [release walkthrough](#release-walkthrough) in development. Confirm session expiry, diagnostic redaction, Azure token accounting and alert delivery before enabling production access.
+5. Run the [release walkthrough](#release-walkthrough) in development. Confirm session expiry, diagnostic redaction, token accounting against the AWS bill, and an AWS budget alert, before enabling production access.
 
 ## License
 

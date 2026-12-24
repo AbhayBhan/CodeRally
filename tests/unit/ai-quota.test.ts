@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import { test, type TestContext } from 'node:test'
 import { Collection } from 'mongodb'
-import type { Post, ServerEvent, Source, User } from '@rally/shared'
+import { dailyLimits, type Post, type ServerEvent, type Source, type User } from '@rally/shared'
 import type { Room } from '../../backend/src/services/room.ts'
 
 Object.assign(process.env, {
@@ -10,10 +10,9 @@ Object.assign(process.env, {
   PREVIEW_ORIGIN: 'http://localhost:5174',
   COMPILER_URL: 'http://localhost:4000',
   MONGODB_URI: 'mongodb://127.0.0.1:27017',
-  AZURE_OPENAI_ENDPOINT: 'https://example.invalid',
-  AZURE_OPENAI_KEY: 'test',
-  AZURE_OPENAI_DEPLOYMENT: 'gpt-5.4-mini',
-  AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS: '',
+  BEDROCK_API_KEY: 'test',
+  BEDROCK_REGION: 'ap-south-1',
+  AI_MODELS: 'qwen3-coder-next,devstral-2',
   AI_USER_REQUESTS: '40',
   AI_USER_TOKENS: '500000',
   AI_GLOBAL_TOKENS: '5000000',
@@ -26,24 +25,22 @@ Object.assign(process.env, {
   RUNTIME_PROVIDER: 'none',
 })
 const { send } = await import('../../backend/src/services/ai.ts')
+const { dailyUsage, reserve } = await import('../../backend/src/services/allowance.ts')
 const { accounts, history, posts, usage } = await import('../../backend/src/repository/collections.ts')
 const { mongo } = await import('../../backend/src/repository/client.ts')
 
-// One step as the Responses API streams it.
-function stepResponse(step: object, usage = { input_tokens: 2000, total_tokens: 2100 }) {
-  const raw = JSON.stringify(step)
-  return new Response(
-    [
-      { type: 'response.function_call_arguments.delta', delta: raw },
-      {
-        type: 'response.output_item.done',
-        item: { type: 'function_call', call_id: 'call', name: 'rally_step', arguments: raw },
-      },
-      { type: 'response.completed', response: { usage } },
-    ]
-      .map((e) => 'data: ' + JSON.stringify(e) + '\n\n')
-      .join(''),
-  )
+// Pieces of a reply as Chat Completions streams it.
+const events = (parts: object[]) =>
+  new Response(parts.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''))
+const callStep = (raw: string) => ({
+  choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'rally_step', arguments: raw } }] } }],
+})
+function stepResponse(step: object, usage = { prompt_tokens: 2000, total_tokens: 2100 }) {
+  return events([
+    callStep(JSON.stringify(step)),
+    { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    { choices: [], usage },
+  ])
 }
 
 function mockStore(t: TestContext) {
@@ -56,7 +53,7 @@ function mockStore(t: TestContext) {
   )
 }
 
-test('two customers share one deployment, one request at a time in turn', async (t) => {
+test('two customers share one model, one request at a time in turn', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
   mockStore(t)
   t.mock.method(accounts, 'findOne', async () => null)
@@ -75,10 +72,11 @@ test('two customers share one deployment, one request at a time in turn', async 
   const requests: { at: number; prompt: string }[] = []
   let finishFirst!: () => void
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
-    const { input } = JSON.parse(String(init.body))
+    // The instructions, the opening message, then each step and what it returned.
+    const { messages } = JSON.parse(String(init.body))
     requests.push({
       at: Date.now(),
-      prompt: JSON.parse(input[0].content).request,
+      prompt: JSON.parse(messages[1].content).request,
     })
     if (requests.length === 1)
       await new Promise<void>((resolve) => {
@@ -86,7 +84,7 @@ test('two customers share one deployment, one request at a time in turn', async 
       })
     init.signal?.throwIfAborted()
     return stepResponse(
-      input.length > 1
+      messages.length > 2
         ? {
             kind: 'plan',
             tools: [],
@@ -112,6 +110,7 @@ test('two customers share one deployment, one request at a time in turn', async 
       put: async (post: Post) => {
         if (post.status !== 'running') completed.push(post)
       },
+      showUsage: async () => {},
       broadcast: (event: ServerEvent) => {
         if (event.type === 'post') events.push(event.post.activity.at(-1) ?? '')
         if (event.type === 'progress' && id === 'one') progress.push(event.progress?.phase)
@@ -171,41 +170,25 @@ test('two customers share one deployment, one request at a time in turn', async 
 test('the account exemption bypasses only its personal limits and preserves usage tracking', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
   mockStore(t)
-  t.mock.method(
-    accounts,
-    'findOne',
-    async ({ id, aiAllowanceExempt }: { id: string; aiAllowanceExempt: boolean }) => {
-      assert.equal(aiAllowanceExempt, true)
-      return id === 'operator' ? { _id: 'account' } : null
-    },
-  )
-  let sharedSpent = 0
+  t.mock.method(accounts, 'findOne', async ({ id }: { id: string }) => ({
+    company: 'acme',
+    aiAllowanceExempt: id === 'operator',
+  }))
+  let sharedSpent = 0,
+    modelSpent = 0
   t.mock.method(
     usage,
     'findOneAndUpdate',
     async ({ _id }: { _id: string }, { $inc }: { $inc: { tokens: number } }) => {
       if (_id.endsWith(':global')) return { tokens: sharedSpent + $inc.tokens, requests: 1 }
+      if (_id.includes(':model:')) return { tokens: modelSpent + $inc.tokens, requests: 1 }
       return { tokens: 500_000 + $inc.tokens, requests: _id.endsWith(':token-capped') ? 1 : 41 }
     },
   )
   const settle = t.mock.method(usage, 'updateMany', async () => ({}))
-  // A Chat reply arrives as text, not a function call.
-  const answer = JSON.stringify({ kind: 'answer', tools: [], message: 'Ready.', suggestion: '' })
-  const fetch = t.mock.method(
-    globalThis,
-    'fetch',
-    async () =>
-      new Response(
-        [
-          { type: 'response.output_text.delta', delta: answer },
-          {
-            type: 'response.completed',
-            response: { usage: { input_tokens: 800, total_tokens: 900 } },
-          },
-        ]
-          .map((e) => 'data: ' + JSON.stringify(e) + '\n\n')
-          .join(''),
-      ),
+  const answer = { kind: 'answer', tools: [], message: 'Ready.', suggestion: '' }
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    stepResponse(answer, { prompt_tokens: 800, total_tokens: 900 }),
   )
 
   async function tryAccount(id: string) {
@@ -224,6 +207,7 @@ test('the account exemption bypasses only its personal limits and preserves usag
       put: async (post: Post) => {
         if (post.status !== 'running') complete(post)
       },
+      showUsage: async () => {},
       broadcast() {},
     } as unknown as Room
     await send(r, user, {
@@ -243,10 +227,14 @@ test('the account exemption bypasses only its personal limits and preserves usag
   assert.equal(fetch.mock.callCount(), 1)
   assert.equal(settle.mock.callCount(), 1)
   assert.deepEqual(settle.mock.calls[0].arguments[0], {
-    _id: { $in: ['1970-01-01:operator', '1970-01-01:global'] },
+    _id: { $in: ['1970-01-01:operator', '1970-01-01:acme:model:qwen3-coder-next', '1970-01-01:global'] },
   })
   assert.match((await tryAccount('request-capped')).reply, /Your daily AI request limit/)
   assert.match((await tryAccount('token-capped')).reply, /Your daily AI allowance/)
+  // The exemption does not lift a model's own limit or the shared one.
+  modelSpent = 1_000_000
+  assert.match((await tryAccount('operator')).reply, /Your company's daily limit for Qwen3 Coder Next/)
+  modelSpent = 0
   sharedSpent = 5_000_000
   assert.match((await tryAccount('operator')).reply, /The shared daily AI allowance/)
   assert.equal(fetch.mock.callCount(), 1)
@@ -262,15 +250,7 @@ test('a reply that breaks off is asked again, and its partial text never repeats
   const plan = { kind: 'plan', tools: [], message: 'Reuse the layout.', suggestion: '' }
   const replies = [
     // The stream ends partway through the message.
-    () =>
-      new Response(
-        'data: ' +
-          JSON.stringify({
-            type: 'response.function_call_arguments.delta',
-            delta: '{"kind":"plan","tools":[],"message":"Reuse the',
-          }) +
-          '\n\n',
-      ),
+    () => events([callStep('{"kind":"plan","tools":[],"message":"Reuse the')]),
     () => new Response('busy', { status: 503 }),
     () => stepResponse(plan),
   ]
@@ -289,6 +269,7 @@ test('a reply that breaks off is asked again, and its partial text never repeats
       if (post.status !== 'running') completed = post
     },
     // What a browser shows: whole posts replace the text, deltas add to it.
+    showUsage: async () => {},
     broadcast: (event: ServerEvent) => {
       if (event.type === 'post') reply = event.post.reply
       if (event.type === 'delta') reply += event.delta
@@ -310,4 +291,69 @@ test('a reply that breaks off is asked again, and its partial text never repeats
   assert.equal(completed?.status, 'done')
   assert.equal(completed?.calls, 3)
   assert.equal(reply, 'Reuse the layout.')
+})
+
+test('a company running out of one model keeps the others, and other companies keep both', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-24T18:30:00Z') })
+  mockStore(t)
+  t.mock.method(accounts, 'findOne', async ({ id }: { id: string }) => ({
+    company: id === 'other' ? 'globex' : 'acme',
+    aiAllowanceExempt: id === 'operator',
+  }))
+  const day = '2026-12-24:'
+  const rows = new Map<string, number>([[day + 'acme:model:qwen3-coder-next', 980_000]])
+  t.mock.method(
+    usage,
+    'findOneAndUpdate',
+    async ({ _id }: { _id: string }, { $inc }: { $inc: { tokens: number } }) => {
+      rows.set(_id, (rows.get(_id) ?? 0) + $inc.tokens)
+      return { tokens: rows.get(_id), requests: 1 }
+    },
+  )
+  t.mock.method(
+    usage,
+    'updateMany',
+    async ({ _id }: { _id: { $in: string[] } }, { $inc }: { $inc: { tokens: number } }) => {
+      for (const id of _id.$in) rows.set(id, rows.get(id)! + $inc.tokens)
+    },
+  )
+  t.mock.method(usage, 'find', ({ _id }: { _id: { $in: string[] } }) => ({
+    toArray: async () =>
+      _id.$in.flatMap((id) => (rows.has(id) ? [{ _id: id, tokens: rows.get(id), requests: 1 }] : [])),
+  }))
+  await assert.rejects(
+    reserve('one', 'qwen3-coder-next', 50_000, true),
+    (e: Error & { remaining?: number }) => {
+      assert.match(e.message, /Your company's daily limit for Qwen3 Coder Next has 20,000 tokens left/)
+      return e.remaining === 20_000
+    },
+  )
+  // A real transaction undoes the refused reservation.
+  rows.clear()
+  rows.set(day + 'acme:model:qwen3-coder-next', 980_000)
+  // Another company has a full limit of its own.
+  const other = await reserve('other', 'qwen3-coder-next', 50_000, true)
+  assert.equal(
+    (await dailyUsage({ id: 'other', name: 'Other' })).models['qwen3-coder-next'].used,
+    50_000,
+  )
+  await other(0)
+  const settle = await reserve('one', 'devstral-2', 50_000, true)
+  await settle(12_000)
+  const one = await dailyUsage({ id: 'one', name: 'One' })
+  assert.deepEqual(one, {
+    resets: Date.parse('2026-12-25T00:00:00Z'),
+    you: { used: 12_000, cap: 500_000 },
+    shared: { used: 12_000, cap: 5_000_000 },
+    models: { 'qwen3-coder-next': { used: 980_000, cap: 1_000_000 } },
+  })
+  assert.equal((await dailyUsage({ id: 'operator', name: 'Operator' })).you, undefined)
+  // The composer's view: Qwen is used up, Devstral is fine, and yesterday's numbers expire.
+  const states = (model: string, now = Date.now()) =>
+    dailyLimits(one, model, now).map(({ scope, state }) => scope + ' ' + state)
+  assert.deepEqual(states('qwen3-coder-next'), ['company reached', 'you fine', 'shared fine'])
+  assert.deepEqual(states('devstral-2'), ['you fine', 'shared fine'])
+  assert.deepEqual(states('qwen3-coder-next', one.resets), [])
+  one.you!.used = 400_000
+  assert.equal(states('devstral-2')[0], 'you close')
 })

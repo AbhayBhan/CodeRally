@@ -19,8 +19,6 @@ export function duration(seconds: number) {
   return seconds < 60 ? seconds + 's' : Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's'
 }
 
-// Display names for the known model deployments.
-export function modelLabel(model: string) {
-  if (model.toLowerCase() === 'gpt-5.4-mini') return 'GPT-5.4 mini'
-  return model
-}
+// A time such as "5:30 AM" in the browser's locale.
+export const time = (v: number) =>
+  new Date(v).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })

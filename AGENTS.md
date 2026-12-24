@@ -37,7 +37,7 @@ to document configuration. Preserve the separate origins for the editor, preview
   `npm run test:e2e -- agent-ui.spec.ts` in another terminal.
 - For Docker tests, build the image with `npm run workspace:image` and start
   `npm run local:workspaces`. Follow the [browser checks](README.md#browser-checks) for the
-  relevant suite. Tests with `E2E_LIVE_AI=1` can incur Azure charges.
+  relevant suite. Tests with `E2E_LIVE_AI=1` can incur Amazon Bedrock charges.
 
 Every push to `main` runs the [deployment workflow](.github/workflows/deploy.yml). A successful
 deployment restarts the services and can interrupt active workspaces.

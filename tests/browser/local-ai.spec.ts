@@ -4,9 +4,9 @@ import { register } from './accounts'
 
 test.skip(
   process.env.E2E_LOCAL !== '1' || process.env.E2E_LIVE_AI !== '1',
-  'Requires explicit local Azure test opt-in',
+  'Requires explicit opt-in to billable AI calls',
 )
-test('Azure edit stays pending until approved and renders after refresh', async ({ page, baseURL }) => {
+test('an AI edit stays pending until approved and renders after refresh', async ({ page, baseURL }) => {
   test.setTimeout(840000)
   const origin = new URL(baseURL!).origin
   expect(new URL(origin).hostname).toMatch(/^(localhost|127\.0\.0\.1)$/)

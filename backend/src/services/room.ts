@@ -28,6 +28,7 @@ import { presentPost } from '../agent/replies.ts'
 import { starter } from './starter.ts'
 import { materialize } from '../agent/tree.ts'
 import { contextWindow, models } from '../config.ts'
+import { dailyUsage } from './allowance.ts'
 import { existing } from '../runtime/workspace.ts'
 
 type Peer = { socket: WebSocket; user: User; cookie?: string; state: Presence }
@@ -172,6 +173,15 @@ export class Room {
   presence() {
     this.broadcast({ type: 'presence', people: [...this.peers.values()].map((p) => p.state) })
   }
+  // Tell everyone here where their daily limits stand, after a model call.
+  async showUsage() {
+    const users = new Map([...this.peers.values()].map((p) => [p.user.id, p.user]))
+    for (const user of users.values()) {
+      const usage = await dailyUsage(user)
+      for (const p of this.peers.values())
+        if (p.user.id === user.id) emit(p.socket, { type: 'usage', usage })
+    }
+  }
   async join(socket: WebSocket, user: User, cookie?: string) {
     this.check(user)
     const peer = randomUUID()
@@ -184,6 +194,7 @@ export class Room {
     const running = await posts.find({ ...query, 'data.status': 'running' }).toArray()
     for (const job of running) if (!recent.some((row) => row._id === job._id)) recent.push(job)
     const log = await history.find(query).sort({ 'data.revision': -1 }).limit(30).toArray()
+    const usage = await dailyUsage(user)
     const p: Peer = { socket, user, cookie, state: { user: user.id, peer, editing: false } }
     if (socket.readyState !== 1) return
     this.peers.set(peer, p)
@@ -195,6 +206,7 @@ export class Room {
       type: 'init',
       models,
       windows: Object.fromEntries(models.map((m) => [m, contextWindow(m)])),
+      usage,
       peer,
       project: this.data,
       docs: Object.fromEntries([...this.docs].map(([id, v]) => [id, encode(v.doc)])),

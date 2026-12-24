@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { catalogue, choices } from './agent/models.ts'
 const envFile = fileURLToPath(new URL('../../.env', import.meta.url))
 if (existsSync(envFile)) process.loadEnvFile(envFile)
 const origin = z
@@ -12,11 +13,22 @@ const origin = z
       (s.startsWith('https://') || ['localhost', '127.0.0.1'].includes(new URL(s).hostname)),
   )
 const secret = z.string().min(1)
-const deployment = z
-  .string()
-  .trim()
-  .max(128)
-  .regex(/^[\w.-]+$/)
+// Token counts by model, such as qwen3-coder-next=100000. A mistyped name or number is an error.
+const byModel = (fallback: string) =>
+  z
+    .string()
+    .default(fallback)
+    .transform((value) =>
+      value
+        .split(',')
+        .filter((pair) => pair.trim())
+        .map((pair) => {
+          const [name, size] = pair.split('=').map((s) => s.trim())
+          return [name, Number(size)] as const
+        }),
+    )
+    .refine((pairs) => pairs.every(([name, n]) => name in catalogue && Number.isInteger(n) && n > 0))
+    .transform((pairs): Record<string, number | undefined> => Object.fromEntries(pairs))
 const count = (n: number) => z.coerce.number().int().positive().default(n)
 export const local = process.argv.includes('--local')
 if (local && (process.env.NODE_ENV === 'production' || process.env.CONTAINER_APP_NAME))
@@ -29,22 +41,28 @@ const schema = z
     COMPILER_URL: origin,
     MONGODB_URI: secret.regex(/^mongodb(\+srv)?:\/\//),
     MONGODB_DB: secret.default('rally'),
-    AZURE_OPENAI_ENDPOINT: z.url().startsWith('https://'),
-    AZURE_OPENAI_KEY: secret,
-    AZURE_OPENAI_DEPLOYMENT: deployment,
-    AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS: z
+    // One Bedrock API key covers every model. See README.md, Models.
+    BEDROCK_API_KEY: secret,
+    BEDROCK_REGION: z
       .string()
-      .default('')
-      .transform((value) =>
-        value
-          .split(',')
-          .map((name) => name.trim())
-          .filter(Boolean),
-      )
-      .pipe(z.array(deployment)),
+      .regex(/^[a-z]{2}(-[a-z]+)+-\d$/)
+      .default('ap-south-1'),
+    // The models people can choose, by their names in agent/models.ts. The first is the default.
+    AI_MODELS: z
+      .string()
+      .default(choices.join(','))
+      .transform((value) => [
+        ...new Set(
+          value
+            .split(',')
+            .map((name) => name.trim())
+            .filter(Boolean),
+        ),
+      ])
+      .refine((names) => names.length > 0 && names.every((name) => choices.includes(name))),
     AI_PAUSED: z.stringbool().default(false),
     AI_USER_REQUESTS: count(40),
-    AI_USER_TOKENS: count(500000),
+    AI_USER_TOKENS: count(2000000),
     AI_GLOBAL_TOKENS: count(5000000),
     AI_CONCURRENCY: count(3),
     AI_REQUEST_GAP_MS: z.coerce.number().int().min(0).max(60000).default(500),
@@ -54,25 +72,12 @@ const schema = z
     AI_TASK_SECONDS: count(900),
     AI_TASK_TOOLS: count(120),
     AI_REPAIRS: z.coerce.number().int().min(0).max(5).default(3),
-    // Context windows by deployment, such as gpt-5.4-mini=400000. Known families have defaults.
-    AI_CONTEXT_WINDOWS: z
-      .string()
-      .default('')
-      .transform((value) =>
-        Object.fromEntries(
-          value
-            .split(',')
-            .map((pair) => pair.split('=').map((s) => s.trim()))
-            .filter(([name, size]) => name && Number(size) > 0)
-            .map(([name, size]) => [name, Math.floor(Number(size))]),
-        ),
-      ),
+    // Overrides for the context windows in agent/models.ts.
+    AI_CONTEXT_WINDOWS: byModel(''),
     // Optional cap on input tokens per model call, below the model's window, to bound spend.
     AI_CONTEXT_TOKENS: z.coerce.number().int().positive().optional(),
     // Output tokens per model call, including the model's reasoning.
     AI_OUTPUT_TOKENS: count(32000),
-    // How much the model thinks before each step. Azure's own default for GPT-5.4 is none.
-    AI_REASONING_EFFORT: z.enum(['none', 'low', 'medium', 'high']).default('medium'),
     APPLICATIONINSIGHTS_CONNECTION_STRING: z.string().optional(),
     // Project workspaces: terminals, package installs and long-running servers in per-project containers.
     RUNTIME_PROVIDER: z.enum(['none', 'docker']).default('none'),
@@ -111,16 +116,9 @@ if (!parsed.success)
       parsed.error.issues.map((i) => i.path.join('.') || i.message).join(', '),
   )
 export const env = parsed.data
-// Tokens a deployment accepts in one request. Override with AI_CONTEXT_WINDOWS.
-export function contextWindow(model: string) {
-  const configured = env.AI_CONTEXT_WINDOWS[model]
-  if (configured) return configured
-  if (/gpt-5/i.test(model)) return 400_000
-  return 128_000
-}
-export const models = [
-  ...new Set([env.AZURE_OPENAI_DEPLOYMENT, ...env.AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS]),
-]
+export const models = env.AI_MODELS
+// Tokens Rally puts in one request to this model. Override with AI_CONTEXT_WINDOWS.
+export const contextWindow = (model: string) => env.AI_CONTEXT_WINDOWS[model] ?? catalogue[model].window
 if (local) {
   if (
     ![env.APP_ORIGIN, env.PREVIEW_ORIGIN, env.COMPILER_URL].every((s) =>

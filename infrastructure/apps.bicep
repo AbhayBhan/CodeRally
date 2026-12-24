@@ -3,8 +3,9 @@ param stage string
 param location string = resourceGroup().location
 param appImage string
 param compilerImage string
-param deploymentName string
-param additionalDeployments array = []
+param bedrockRegion string = 'ap-south-1'
+@description('Models to offer, the default first. Empty offers all of them.')
+param models array = []
 param paused bool = false
 param dailyRequests int
 param dailyAccountTokens int
@@ -35,9 +36,6 @@ resource insights 'Microsoft.Insights/components@2020-02-02' existing = {
 }
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
  name: 'cr-${stage}-${suffix}'
-}
-resource model 'Microsoft.CognitiveServices/accounts@2024-10-01' existing = {
- name: '${prefix}-${suffix}'
 }
 resource shell 'Microsoft.Web/staticSites@2023-12-01' existing = {
  name: '${prefix}-preview'
@@ -142,20 +140,16 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         value: 'rally_${stage}'
       }
       {
-        name: 'AZURE_OPENAI_KEY'
+        name: 'BEDROCK_API_KEY'
         secretRef: 'model-key'
       }
       {
-        name: 'AZURE_OPENAI_ENDPOINT'
-        value: model.properties.endpoint
+        name: 'BEDROCK_REGION'
+        value: bedrockRegion
       }
       {
-        name: 'AZURE_OPENAI_DEPLOYMENT'
-        value: deploymentName
-      }
-      {
-        name: 'AZURE_OPENAI_ADDITIONAL_DEPLOYMENTS'
-        value: join(additionalDeployments, ',')
+        name: 'AI_MODELS'
+        value: empty(models) ? 'qwen3-coder-next,qwen3-coder-30b,devstral-2' : join(models, ',')
       }
       {
         name: 'AI_PAUSED'

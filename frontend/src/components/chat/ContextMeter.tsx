@@ -1,6 +1,6 @@
 import { useRef, useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
-import type { Post } from '@rally/shared'
+import { modelLabel, type Limit, type Post } from '@rally/shared'
 import { compact } from '../../utils/format'
 
 // The context meter: how full the model's window was on the largest request of the last task,
@@ -12,6 +12,8 @@ export function ContextMeter({
   parts,
   spent,
   steps,
+  today,
+  model,
 }: {
   used: number
   size: number
@@ -19,6 +21,8 @@ export function ContextMeter({
   parts?: NonNullable<Post['context']>['parts']
   spent: number
   steps: number
+  today: Limit[]
+  model?: string
 }) {
   const [at, place] = useState<DOMRect | null>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -99,6 +103,25 @@ export function ContextMeter({
                 Spent in this chat: {spent.toLocaleString()} tokens over {steps} model steps. Every step
                 sends the context again, so spending grows much faster than the window.
               </p>
+            )}
+            {today.length > 0 && (
+              <>
+                <b>Used today</b>
+                <ul>
+                  {today.map((limit) => (
+                    <li key={limit.scope}>
+                      {limit.scope === 'you'
+                        ? 'You'
+                        : limit.scope === 'company'
+                          ? modelLabel(model ?? '') + ', your company'
+                          : 'All models, everyone'}
+                      <span>
+                        {compact(limit.used)} / {compact(limit.cap)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </>
             )}
           </div>,
           document.body,
