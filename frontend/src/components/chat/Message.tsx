@@ -29,6 +29,8 @@ export function Message({
   const p = live.state.project!
   const user = p.members.find((m) => m.id === post.actor.id) ?? post.actor
   const running = post.status === 'running'
+  // After the changes are applied, Rally looks at the running app.
+  const busy = running || !!post.progress
   // A task that stopped before finishing keeps its draft until someone continues it.
   const stopped = post.resumable && post.status === 'failed'
   // An edit request can end with an answer. "done" alone would read as if files had changed.
@@ -36,8 +38,18 @@ export function Message({
   return (
     <article>
       <div className="row by">
-        <Avatar user={user} />
-        <b>{user.name}</b>
+        {post.repair ? (
+          <>
+            <Sparkles />
+            <b>Rally</b>
+            <span className="tag">Repair {post.repair.round} of 2</span>
+          </>
+        ) : (
+          <>
+            <Avatar user={user} />
+            <b>{user.name}</b>
+          </>
+        )}
         <small>{when(post.at)}</small>
       </div>
       <div className="prompt">{post.prompt}</div>
@@ -91,8 +103,11 @@ export function Message({
                       ? 'No files changed'
                       : post.status}
             </span>
-            {running && user.id === live.user.id && (
-              <Icon label="Stop request" onClick={() => live.act({ type: 'cancel', id: post.id })}>
+            {busy && user.id === live.user.id && (
+              <Icon
+                label={running ? 'Stop request' : 'Stop checking the app'}
+                onClick={() => live.act({ type: 'cancel', id: post.id })}
+              >
                 <Square />
               </Icon>
             )}
@@ -129,7 +144,7 @@ export function Message({
               {post.reply}
             </Markdown>
           </div>
-          {running && <Progress post={post} />}
+          {busy && <Progress post={post} />}
           {write && (post.plan || post.status === 'waiting') && (
             <button className="change" onClick={follow}>
               {post.plan ? 'Implement plan' : 'Answer question'}

@@ -31,6 +31,12 @@ export const catalogue: Record<string, Model> = {
     output: 16_000,
     internal: true,
   },
+  'qwen3-vl': {
+    bedrock: 'qwen.qwen3-vl-235b-a22b-instruct',
+    window: 256_000,
+    output: 16_000,
+    internal: true,
+  },
 }
 // Models each company can use for only so many tokens a day. Add a model here to limit it. The rest
 // count only toward the daily limits for each person and the whole server.
@@ -41,3 +47,5 @@ export const companyTokens: Record<string, number> = {
 export const choices = Object.keys(catalogue).filter((name) => !catalogue[name].internal)
 // Names conversations and makes the small decisions in helper.ts.
 export const helperModel = 'gpt-oss-20b'
+// Looks at pictures of the running app.
+export const visionModel = 'qwen3-vl'

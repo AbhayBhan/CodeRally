@@ -373,6 +373,10 @@ export class Workspace {
     this.browser.push({ ...problem, at: Date.now(), count: 1, revision: this.room.data.revision })
     if (this.browser.length > 30) this.browser.shift()
   }
+  // Text from the app without the project's secrets.
+  hide(value: string) {
+    return redact(value, this.hidden)
+  }
   // A snapshot for Rally. It never starts a stopped workspace.
   async logs(): Promise<AppLogs> {
     const { state, running, phase, command, exit, port } = this.state
@@ -381,7 +385,7 @@ export class Workspace {
       text = await this.call<{ text?: string }>('/console', {}, 10000)
         .then((r) => r.text)
         .catch(() => undefined)
-    const hide = (value: string) => redact(value, this.hidden)
+    const hide = (value: string) => this.hide(value)
     return {
       state,
       running,

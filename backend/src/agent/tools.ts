@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { ensure, path, edits, type Change, type Source } from '@rally/shared'
+import { ensure, path, edits, lineChanges, Problem, type Change, type Source } from '@rally/shared'
 import { materialize } from './tree.ts'
+import { jsxPath } from './heuristics.ts'
 import { withDependency } from './packages.ts'
+import { joined, lockfile, type Range } from './view.ts'
 
 const read = [
   z.strictObject({ tool: z.enum(['list_files']) }),
@@ -24,7 +26,23 @@ const all = z.union([...read, ...mutations, z.strictObject({ tool: z.enum(['get_
 export type Tool = z.infer<typeof all>
 // The most text one read_file call returns. A longer file is read in line ranges.
 const readChars = 40_000
-export function stepSchema(plan: boolean, final = false, retryEdit = false) {
+
+// An operation that could not be done on its own. The rest of its batch still stands, and only this
+// one has to be sent again.
+export class Skipped extends Problem {}
+
+// Text that stands for code the model left out, such as "// ... rest of the file". In a file it would
+// replace real code.
+const omission =
+  /^\s*(?:\/\/|\/\*|\{\s*\/\*|#|<!--)?\s*(?:\.{3}|…)\s*(?:\(?(?:the\s+)?(?:rest|existing|remaining|previous|other|same|unchanged|omitted|keep|more)\b.*)?(?:\*\/\s*\}?|-->)?\s*$|^\s*(?:\/\/|\/\*|\{\s*\/\*|#|<!--)\s*\(?(?:(?:the\s+)?rest of (?:the |this )?(?:file|code|component|class|function|styles)\b|(?:existing|remaining|previous|other) (?:code|methods|functions|styles|imports|content)\b.*(?:here|unchanged|as before|remains?|stays?|same)|(?:code|content) omitted\b|unchanged code\b).*$|^\s*\[(?:omitted|unchanged|truncated)\]\s*$/i
+export function placeholder(text: string, current = '') {
+  const existing = new Set(current.split('\n').map((line) => line.trim()))
+  return text
+    .split('\n')
+    .find((line) => omission.test(line) && !existing.has(line.trim()))
+    ?.trim()
+}
+export function stepSchema(plan: boolean, final = false, retryEdit = false, act = false) {
   const kinds: ('continue' | 'ask' | 'answer' | 'plan' | 'finish')[] = []
   if (!final) kinds.push('continue')
   kinds.push('ask')
@@ -33,9 +51,11 @@ export function stepSchema(plan: boolean, final = false, retryEdit = false) {
   else kinds.push('finish')
   return z.strictObject({
     kind: z.enum(kinds),
-    tools: z.array(plan ? z.union(read) : final ? z.union(mutations) : all),
+    tools: z.array(plan ? z.union(read) : final || act ? z.union(mutations) : all),
     message: z.string(),
     suggestion: z.string(),
+    // What is left to do after this step. Empty edits the last step of the work.
+    next: z.string().default(''),
   })
 }
 
@@ -63,12 +83,11 @@ export class Draft {
   get sources() {
     return [...this.draft.values()]
   }
-  // Files whose full text is already in the model's context count as fully read.
-  know(paths: string[]) {
-    for (const name of paths) {
-      this.inspected.add(name)
-      this.complete.add(name)
-    }
+  // What the current step shows the model. Any file it can see or has an outline of may be edited,
+  // because an edit has to match the text. Only a file shown whole in this step may be replaced.
+  know(whole: string[], outlined: string[] = []) {
+    this.complete = new Set(whole)
+    for (const name of [...whole, ...outlined]) this.inspected.add(name)
   }
   get paths() {
     return this.sources.filter((f) => !f.folder).map((f) => f.path)
@@ -105,6 +124,36 @@ export class Draft {
     this.version++
     return skipped
   }
+  // A correction by the server to a file this task changed.
+  amend(name: string, text: string) {
+    this.draft.set(name, { ...this.draft.get(name)!, text })
+    this.version++
+  }
+  // Moves files this task created to the ending their text needs, and updates imports that name it.
+  // Returns what moved.
+  renameJsx() {
+    const moved = this.sources.flatMap((f) => {
+      const to = jsxPath(f.path, f.text)
+      return to === f.path || f.folder || this.original.has(f.path) || this.draft.has(to)
+        ? []
+        : [{ from: f.path, to }]
+    })
+    for (const { from, to } of moved) {
+      const file = this.draft.get(from)!
+      this.draft.delete(from)
+      this.draft.set(to, { ...file, path: to })
+      this.inspected.add(to)
+      const ending = new RegExp(
+        `(from\\s*|import\\s*\\(?\\s*)(["'][^"']*/${from.split('/').at(-1)!.replaceAll('.', '\\.')})(["'])`,
+        'g',
+      )
+      for (const f of this.changes.flatMap((c) => c.after ?? []))
+        if (ending.test(f.text))
+          this.draft.set(f.path, { ...f, text: f.text.replace(ending, '$1$2x$3') })
+    }
+    if (moved.length) this.version++
+    return moved
+  }
   get changes() {
     const changes: Change[] = []
     for (const name of new Set([...this.original.keys(), ...this.draft.keys()])) {
@@ -118,18 +167,32 @@ export class Draft {
     if (t.tool === 'list_files') return this.paths
     if (t.tool === 'search_files') {
       ensure(t.query.length > 0 && t.query.length <= 200, 'Search for 1–200 characters.')
-      const matches = []
+      // Each match with the lines around it, so that a search can replace a read.
+      const matches: { path: string; lines: string; text: string }[] = []
+      let count = 0
       for (const f of this.sources) {
         // Lockfiles are generated and would crowd out source matches. read_file still works.
-        if (f.folder || /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/.test(f.path)) continue
-        let line = 0
-        for (const value of f.text.split('\n')) {
-          line++
-          const at = value.toLowerCase().indexOf(t.query.toLowerCase())
-          if (at < 0) continue
-          matches.push({ path: f.path, line, text: value.slice(Math.max(0, at - 70), at + 150) })
-          if (matches.length === 15) return matches
+        if (f.folder || lockfile.test(f.path)) continue
+        const lines = f.text.split('\n')
+        const hits: Range[] = []
+        for (const [i, value] of lines.entries()) {
+          if (!value.toLowerCase().includes(t.query.toLowerCase())) continue
+          hits.push([i - 1, i + 3])
+          if (++count === 15) break
         }
+        for (const [start, end] of joined(hits, lines.length))
+          matches.push({
+            path: f.path,
+            lines: start + '-' + end,
+            text: lines
+              .slice(start - 1, end)
+              .map((line) => {
+                const at = line.toLowerCase().indexOf(t.query.toLowerCase())
+                return line.length > 220 ? line.slice(Math.max(0, at - 70), Math.max(0, at) + 150) : line
+              })
+              .join('\n'),
+          })
+        if (count === 15) return matches
       }
       return matches
     }
@@ -175,10 +238,10 @@ export class Draft {
     if (t.tool === 'create_file' || t.tool === 'write_file') {
       // Both write a whole file: a new path is created, so the tool name alone never discards a
       // batch. A file that existed before this task is replaced only after it was read in full.
-      ensure(
-        !current || !base || this.complete.has(name),
-        'This file exists. Read the entire file before replacing it, or use edit_file.',
-      )
+      if (current && base && !this.complete.has(name))
+        throw new Skipped(
+          'This file exists. Read the entire file before replacing it, or use edit_file.',
+        )
       text = t.text
     } else {
       ensure(current, 'File unavailable. Use create_file for a new path.')
@@ -191,12 +254,19 @@ export class Draft {
           // Models often get indentation or trailing spaces wrong. Accept one unique match of the
           // same lines with surrounding whitespace ignored, keeping the file's own indentation.
           const loose = looseEdit(current.text, t.match, t.text)
-          ensure(loose !== undefined, 'Match missing or ambiguous. Reread this file.')
+          if (loose === undefined) throw new Skipped('Match missing or ambiguous. Reread this file.')
           text = loose
         }
       } else text = null
     }
     text = text?.replace(/\r\n?/g, '\n') ?? null
+    const missing = 'text' in t && placeholder(t.text, current?.text)
+    if (missing)
+      throw new Skipped(
+        'This text has a placeholder instead of code: "' +
+          missing.slice(0, 100) +
+          '". Send the complete text, or change only some lines with edit_file.',
+      )
     // Rewriting a file with identical text is harmless. Never let it discard the rest of a batch.
     if (text === (current?.text ?? null))
       return { path: name, unchanged: true, note: 'Identical to the current file. Nothing changed.' }
@@ -218,6 +288,15 @@ export class Draft {
       throw e
     }
     this.version++
+    if (t.tool === 'write_file' && current && text !== null) {
+      const { removed, added } = lineChanges(current.text, text)
+      const total = current.text.split('\n').length
+      if (total > 60 && removed.length + added.length < total * 0.2)
+        return {
+          staged: name,
+          note: `This rewrite changed ${added.length} of ${total} lines. Use edit_file for small changes: it sends only those lines.`,
+        }
+    }
     return { staged: name }
   }
   // Files a command created, changed or deleted in the private copy join the draft. Read-only
@@ -268,13 +347,13 @@ export class Draft {
     return { changed, rejected }
   }
   // A structured package.json change with a registry version, never one the model wrote.
-  addPackage(pkg: string, version: string) {
+  addPackage(pkg: string, version: string, dev = false) {
     const name = 'package.json'
     const current = this.draft.get(name),
       base = this.original.get(name)
     ensure(current && !current.folder, 'This project has no package.json.')
     ensure(!base || this.editableIds.has(base.id), 'package.json is read-only. Ask for edit permission.')
-    const text = withDependency(current.text, pkg, version)
+    const text = withDependency(current.text, pkg, version, dev)
     const dependency = pkg + '@^' + version
     if (text === current.text) return { staged: name, dependency, unchanged: true }
     const old = this.draft

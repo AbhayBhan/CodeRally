@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { Problem, client, id } from '@rally/shared'
 import { emit, room } from '../services/room.ts'
+import { looked } from '../services/look.ts'
 import { authenticate } from '../services/sessions.ts'
 import { roomConnections } from '../telemetry.ts'
 import type { ProjectRoute } from './projects.ts'
@@ -47,7 +48,8 @@ export async function liveRoutes(app: FastifyInstance) {
         if (message.type === 'presence') {
           peer.state = { ...message.value, user: user.id, peer: peer.state.peer }
           r.presence()
-        } else {
+        } else if (message.type === 'looked') looked(peer.state.peer, message.id, message.view)
+        else {
           nonce = message.nonce
           await r.run(async () => {
             const current = await authenticate(cookie)

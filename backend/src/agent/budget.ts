@@ -1,18 +1,20 @@
 import { bytes, Problem } from '@rally/shared'
 
-// One finished exchange of a task: the message sent to the model and the step it returned.
-export type Turn = { input: string; step: object }
-
 export class BudgetLimit extends Problem {}
 export class OutputLimit extends Problem {
-  constructor() {
+  // kept holds the parts of the reply that were complete before the cut.
+  constructor(public kept?: Record<string, unknown>) {
     super('The model reached its output limit. The incomplete response was discarded.')
   }
 }
 
 // A reply that cannot be used, such as one cut off or not a valid step. Nothing in it ran.
 export class BadReply extends Problem {
-  constructor(public detail: string) {
+  constructor(
+    public detail: string,
+    // The parts that were complete, when some were.
+    public kept?: Record<string, unknown>,
+  ) {
     super("The model's replies could not be used.")
   }
 }
@@ -35,26 +37,25 @@ export function trimResults(results: { path?: string }[], focus: string[] = []) 
 // Code and JSON average three to four bytes per token. Three keeps the estimate conservative.
 export const estimateTokens = (text: string) => Math.ceil(bytes(text) / 3)
 
-// Fit one model request within the task's remaining tokens and the per-call context limit.
-// The estimate covers the serialized instructions, tools and input, including JSON escaping.
-// Older conversation goes first, then tool observations. Project files are sized before the
-// task starts and stay, because the agent edits them without reading them again. The task's own
-// steps in turns stay whole; only the message that opened the task shrinks.
+// Fit one model request within the task's remaining tokens and the per-call context limit. The estimate
+// covers the serialized instructions, tools and input. Older conversation goes first, then tool
+// results, then the files that matter least, which the model can still open. keepFiles refuses instead of
+// dropping files, for a call that judges them and would call the absent ones missing.
 export function fitRequest<T extends { body: unknown }>(
   input: string,
-  make: (value: string, turns: Turn[]) => T,
+  make: (value: string) => T,
   available: number,
   output: number,
   contextLimit = 24_000,
-  turns: Turn[] = [],
+  keepFiles = false,
 ) {
-  const context = JSON.parse(turns[0]?.input ?? input)
+  const context = JSON.parse(input)
   for (;;) {
-    const request = make(input, turns)
+    const request = make(input)
     const body = JSON.stringify(request.body)
     const prompt = estimateTokens(body) + 512
     const cost = prompt + output
-    if (cost <= available && cost <= contextLimit) return { request, body, cost, prompt, input, turns }
+    if (cost <= available && cost <= contextLimit) return { request, body, cost, prompt, input }
     // Bytes to remove, at three bytes per token, so long conversations shrink in one pass.
     let over = Math.max(cost - available, prompt + output - contextLimit) * 3
     const logged = (context.recent ?? []).filter((t: { steps?: unknown }) => t.steps)
@@ -71,27 +72,21 @@ export function fitRequest<T extends { body: unknown }>(
     else if (context.changeLog?.length > 1) context.changeLog.pop()
     else if (context.results?.length > 1) trimResults(context.results, context.focus)
     else if (context.projectGuidance?.length > 1) context.projectGuidance.pop()
+    else if (context.files?.length > 1 && !keepFiles) context.files.pop()
     else throw new BudgetLimit('Task token or context limit reached. Narrow the request.')
-    const opening = JSON.stringify(context)
-    if (turns.length) turns = [{ ...turns[0], input: opening }, ...turns.slice(1)]
-    else input = opening
+    input = JSON.stringify(context)
   }
 }
 
-// Split a request's measured input tokens across its parts, in proportion to their text. The
-// message that opened the task holds the files and conversation; every later one is work.
-export function contextParts(system: string, input: string, used: number, turns: Turn[] = []) {
-  const opening = turns[0]?.input ?? input
-  const steps = turns.length
-    ? input.length + JSON.stringify(turns).length - JSON.stringify(opening).length
-    : 0
+// Split a request's measured input tokens across its parts, in proportion to their text.
+export function contextParts(system: string, input: string, used: number) {
   let data: Record<string, unknown> = {}
   try {
-    data = JSON.parse(opening)
+    data = JSON.parse(input)
   } catch {}
   const size = (keys: string[]) =>
     keys.reduce((n, k) => n + (data[k] === undefined ? 0 : JSON.stringify(data[k]).length), 0)
-  const files = size(['projectFiles'])
+  const files = size(['files', 'outline', 'paths'])
   const conversation = size([
     'request',
     'recent',
@@ -104,11 +99,19 @@ export function contextParts(system: string, input: string, used: number, turns:
     'selection',
     'errors',
   ])
-  const work =
-    steps +
-    size(['draftFiles', 'results', 'diagnostics', 'staged', 'soFar', 'packages', 'modules', 'revision'])
-  const other = Math.max(0, opening.length + steps - files - conversation - work)
-  const scale = used / Math.max(1, system.length + opening.length + steps)
+  const work = size([
+    'log',
+    'results',
+    'diagnostics',
+    'staged',
+    'contract',
+    'plan',
+    'changes',
+    'revision',
+    'app',
+  ])
+  const other = Math.max(0, input.length - files - conversation - work)
+  const scale = used / Math.max(1, system.length + input.length)
   const share = (n: number) => Math.round(n * scale)
   return {
     instructions: share(system.length),

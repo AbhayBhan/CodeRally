@@ -1,8 +1,9 @@
 import type { User } from './accounts.ts'
 import type { Change } from './project.ts'
 
-// What the model is doing in the current step of a running task.
-export type Progress = { phase: 'thinking' | 'writing'; path?: string }
+// What is happening right now: the model's current step in a running task, or, once its changes are
+// applied, Rally starting the app and looking at it.
+export type Progress = { phase: 'thinking' | 'writing' | 'starting' | 'looking'; path?: string }
 
 // A message in a conversation: a request to Rally, its reply and its result, or a comment.
 export type Post = {
@@ -51,10 +52,14 @@ export type Post = {
     | 'done'
   files: string[]
   revisionOf?: string
+  // A repair that Rally started itself, after it saw the running app was broken: which attempt it is,
+  // what the user had asked for, and the tokens that request used before.
+  // the files the work so far changed, by ID, and what earlier repairs took for the cause.
+  repair?: { round: number; request: string; spent: number; files?: string[]; tried?: string[] }
   selection?: string
   errors?: string
   activity: string[]
-  // Set only while a model call runs. Never stored.
+  // Set only while it happens. Never stored.
   progress?: Progress
   changes?: Change[]
   reviewer?: User

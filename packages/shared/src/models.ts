@@ -3,6 +3,7 @@ const names: Record<string, string> = {
   'qwen3-coder-next': 'Qwen3 Coder Next',
   'qwen3-coder-30b': 'Qwen3 Coder 30B',
   'devstral-2': 'Mistral Devstral 2',
+  'qwen3-vl': 'Qwen3-VL',
 }
 export const modelLabel = (model: string) => names[model] ?? model
 

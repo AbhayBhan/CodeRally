@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { view as viewSchema, type View } from '@rally/shared'
 import {
   ExternalLink,
   Smartphone,
@@ -124,6 +125,8 @@ function Sizes({ size, resize }: { size: number; resize: (n: number) => void }) 
   )
 }
 
+// The size Rally looks at a page in. The panel is often too small to judge one.
+const lookSize = { width: 1280, height: 720 }
 type BrowserProblem = { kind: string; message: string; source?: string }
 // Workspace projects show the running server through the member's private preview origin.
 // The proxy adds a reporter to the app's pages, which posts browser errors here and to Rally.
@@ -147,6 +150,40 @@ function Webview({
   const [typed, type] = useState('/')
   const serving = rt.state === 'ready' && rt.running && !!rt.port
   const origin = address?.origin
+  // Set while Rally waits for a picture of the page.
+  const request = useRef<{ id: string; game?: boolean; done: (view?: View) => void }>(undefined)
+  const viewport = useRef<HTMLDivElement>(null)
+  const [scale, setScale] = useState(0)
+  useEffect(() => {
+    live.look = (game) =>
+      new Promise((resolve) => {
+        const box = viewport.current?.getBoundingClientRect()
+        if (!box?.width || !box.height) return resolve(undefined)
+        const done = (view?: View) => {
+          clearTimeout(timer)
+          request.current = undefined
+          setScale(0)
+          // The page was played, so give it back as it opens.
+          if (view?.played) refresh((n) => n + 1)
+          resolve(view)
+        }
+        const timer = setTimeout(done, 60_000)
+        request.current?.done()
+        request.current = { id: crypto.randomUUID(), game, done }
+        setScale(Math.min(1, box.width / lookSize.width, box.height / lookSize.height))
+        // A fresh page shows what a visitor gets, without state left over from hot updates.
+        refresh((n) => n + 1)
+      })
+    return () => {
+      live.look = undefined
+      request.current?.done()
+    }
+  }, [live])
+  // Asks the page again whenever it loads, because a page can reload itself while it starts.
+  function loaded() {
+    const { id, game } = request.current ?? {}
+    if (id && origin) frame.current?.contentWindow?.postMessage({ rally: 'look', id, game }, origin)
+  }
   useEffect(() => {
     if (!serving) return
     // Reconnecting can mean the backend restarted and lost its issued addresses.
@@ -169,6 +206,11 @@ function Webview({
     if (!origin) return
     const listen = (e: MessageEvent) => {
       if (e.origin !== origin || e.source !== frame.current?.contentWindow) return
+      if (e.data?.rally === 'looked') {
+        if (e.data.id === request.current?.id)
+          request.current?.done(viewSchema.safeParse(e.data.view).data)
+        return
+      }
       const p = e.data?.rally === 'problem' ? e.data.problem : undefined
       if (!p || typeof p.message !== 'string') return
       const problem: BrowserProblem = {
@@ -247,10 +289,14 @@ function Webview({
           </>
         )}
       </header>
-      <div className="viewport">
+      <div className="viewport" ref={viewport}>
         {serving && address ? (
-          <div className="device" style={{ width: size || '100%' }}>
+          <div
+            className={'device' + (scale ? ' looking' : '')}
+            style={scale ? { ...lookSize, transform: `scale(${scale})` } : { width: size || '100%' }}
+          >
             <iframe
+              onLoad={loaded}
               ref={frame}
               key={address.reload + ':' + rt.port}
               title="Running app"

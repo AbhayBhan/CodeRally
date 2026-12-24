@@ -19,9 +19,34 @@ export const presence = z.object({
   following: id.optional(),
 })
 export type Presence = z.infer<typeof presence> & { user: string; peer: string }
+// What the running app looks like in a member's Webview: pictures of the page, its visible text and the
+// errors its browser reported. played is set when the page is a game or scene that was started for the
+// second picture. The page is project code, so all of it is untrusted.
+export const pictureLimit = 700_000
+export const view = z.object({
+  pictures: z
+    .array(
+      z
+        .string()
+        .max(pictureLimit)
+        .regex(/^data:image\/(?:jpeg|png);base64,/),
+    )
+    .max(2),
+  text: z.string().max(3000),
+  errors: z.array(z.string().max(1000)).max(5),
+  played: z.boolean(),
+  // What the page itself can prove: an uncaught error, nothing on the page, or a scene that does not draw.
+  fault: z.enum(['error', 'blank', 'scene']).optional(),
+  // What the picture cannot tell: the camera, lights and largest objects of a 3D scene, or the elements
+  // of a page without text.
+  scene: z.string().max(3000).optional(),
+})
+export type View = z.infer<typeof view>
 export const client = z.discriminatedUnion('type', [
   z.object({ type: z.literal('presence'), value: presence }),
   z.object({ type: z.literal('edit'), file: id, update: z.string().max(2_000_000), nonce: id }),
+  // The answer to a look event. Without a view, this browser has no Webview open or got no picture.
+  z.object({ type: z.literal('looked'), id, view: view.optional() }),
 ])
 export type ClientEvent = z.infer<typeof client>
 export type ServerEvent =
@@ -45,6 +70,9 @@ export type ServerEvent =
   | { type: 'progress'; id: string; progress?: Progress }
   | { type: 'usage'; usage: DailyUsage }
   | { type: 'runtime'; runtime: Runtime }
+  // Asks this browser for a picture of its Webview. Without an id, the picture is no longer needed.
+  // game: the project draws with a 3D or game library, so its start button may be pressed.
+  | { type: 'look'; id?: string; game?: boolean }
   | { type: 'error'; message: string; nonce?: string }
 
 const resolution = z.object({

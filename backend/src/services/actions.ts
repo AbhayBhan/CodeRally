@@ -18,7 +18,7 @@ import { env } from '../config.ts'
 import { updateMemories } from '../agent/memory.ts'
 import { applyChecked } from '../agent/apply.ts'
 import { validateDraft } from '../agent/compile.ts'
-import { send } from './ai.ts'
+import { afterApply, send } from './ai.ts'
 import { destroy } from '../runtime/workspace.ts'
 
 export async function redeem(r: Room, user: User, key: string) {
@@ -193,13 +193,13 @@ export async function perform(r: Room, user: User, a: Action): Promise<Reply> {
   return {}
 }
 
-export function approve(
+export async function approve(
   r: Room,
   user: User,
   a: Extract<Action, { type: 'review' }>,
   authenticate: () => Promise<User>,
 ) {
-  return applyChecked(
+  const reply = await applyChecked(
     r,
     async () => {
       ensure((await authenticate()).id === user.id, 'Session changed.', 403)
@@ -216,4 +216,6 @@ export function approve(
     user,
     a.resolution,
   )
+  void afterApply(r, a.id, user)
+  return reply
 }

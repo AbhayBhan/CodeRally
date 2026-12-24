@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { sendStep, stepRequest, Throttled } from '../agent/bedrock.ts'
+import { finishedParts } from '../agent/step.ts'
 import { catalogue } from '../agent/models.ts'
 import {
   ensure,
@@ -13,7 +14,15 @@ import {
   type Post,
   type Progress,
 } from '@rally/shared'
-import { continueOnly, digest, memoryContext, workSummary, type TaskContext } from '../agent/memory.ts'
+import {
+  continueOnly,
+  digest,
+  memoryContext,
+  stepLines,
+  suspects,
+  workSummary,
+  type TaskContext,
+} from '../agent/memory.ts'
 import { runAgent } from '../agent/orchestrator.ts'
 import { instructions } from '../agent/instructions.ts'
 import { BadReply, BudgetLimit, contextParts, fitRequest, logFault } from '../agent/budget.ts'
@@ -21,7 +30,8 @@ import { ModelQueue } from '../agent/model-queue.ts'
 import { stageInstructions } from '../agent/build-plan.ts'
 import { applyChecked } from '../agent/apply.ts'
 import { validateDraft } from '../agent/compile.ts'
-import { latestVersion } from '../agent/packages.ts'
+import { resolvePackage } from '../agent/packages.ts'
+import { render } from '../agent/view.ts'
 import { enabled as runtimes, existing, workspaceFor } from '../runtime/workspace.ts'
 import { secretNames } from './secrets.ts'
 import { cleanTitle, fallbackTitle } from '../agent/titles.ts'
@@ -29,7 +39,7 @@ import {
   addsTests,
   asksForTests,
   asksToWriteTests,
-  failureText,
+  failures,
   isTestFile,
   ranNoTests,
 } from '../agent/test-output.ts'
@@ -37,13 +47,30 @@ import { contextWindow, env, models } from '../config.ts'
 import { history, posts } from '../repository/collections.ts'
 import { reserve, TokenAllowance } from './allowance.ts'
 import { askHelper } from './helper.ts'
+import { lookAt, report, visible, type Seen } from './look.ts'
 import type { Room } from './room.ts'
 
 type Request = Extract<Action, { type: 'send' }>
 // Waiting out throttling is cheaper than losing a task's draft. The task deadline still applies.
 const maxRateLimitRetries = 8
+// The longest reply each small call may give. An ordinary step and a group of files may use all the
+// model has.
+const replyTokens: Record<string, number> = {
+  outline: 5000,
+  repair: 6000,
+  mend: 6000,
+  rewrite: 12000,
+  review: 3000,
+  chat: 8000,
+}
+const shortReply = 5000
 const queues = new Map(models.map((model) => [model, new ModelQueue(env.AI_REQUEST_GAP_MS)]))
 let active = 0
+// Repairs Rally may make by itself after seeing the app broken, and the tokens one needs.
+const maxRepairs = 2
+const repairTokens = 40_000
+// The most one of them may use. A fault that takes more is one for the user to describe.
+const repairAllowance = 50_000
 // Conversations being named now, so two quick first messages name it once.
 const naming = new Set<string>()
 // Name a new conversation from its first message with a small internal call counted in the person's
@@ -65,12 +92,19 @@ async function nameThread(r: Room, thread: string, prompt: string, user: User) {
     naming.delete(thread)
   }
 }
-export async function send(r: Room, user: User, a: Request) {
+export async function send(
+  r: Room,
+  user: User,
+  a: Request,
+  // Set when Rally itself asks for a repair, with the files to look at first.
+  repair?: { post: Post['repair']; suspects: string[] },
+) {
   ensure(
     r.data.threads.some((t) => t.id === a.thread),
     'Thread unavailable',
   )
-  if (r.data.threads.find((t) => t.id === a.thread)?.auto) void nameThread(r, a.thread, a.prompt, user)
+  if (!repair && r.data.threads.find((t) => t.id === a.thread)?.auto)
+    void nameThread(r, a.thread, a.prompt, user)
   const base = r.sources(),
     selected = base.filter(
       (f) => a.mode !== 'plan' && a.mode !== 'chat' && a.files.includes(f.id) && !f.folder,
@@ -86,6 +120,7 @@ export async function send(r: Room, user: User, a: Request) {
     projectRead: a.mode !== 'comment' && a.mode !== 'chat',
     files: selected.map((f) => f.path),
     revisionOf: a.revisionOf,
+    repair: repair?.post,
     reference: a.reference,
     scope: selected.map((f) => f.id),
     selection: a.selection,
@@ -103,11 +138,13 @@ export async function send(r: Room, user: User, a: Request) {
   ensure(models.includes(model), 'That model is unavailable. Refresh and choose another model.')
   post.model = model
   ensure(!env.AI_PAUSED, 'AI paused by the operator. Please try again later.', 503)
-  ensure(
-    active < env.AI_CONCURRENCY && !Array.from(r.jobs.values()).some((j) => j.user === user.id),
-    'AI busy. Retry when a running task finishes.',
-    429,
-  )
+  const busy = () => {
+    const own = [...r.jobs.values()].filter((j) => j.user === user.id)
+    return active >= env.AI_CONCURRENCY || own.some((j) => !j.looking)
+  }
+  ensure(!busy(), 'AI busy. Retry when a running task finishes.', 429)
+  // A new message matters more than looking at the last result.
+  for (const job of r.jobs.values()) if (job.looking && job.user === user.id) job.abort.abort()
   ensure(!(a.reference && a.revisionOf), 'Choose one reference.')
   const related = a.reference ?? a.revisionOf
   const stored = related
@@ -139,7 +176,7 @@ export async function send(r: Room, user: User, a: Request) {
     if (a.continueOf)
       candidate = (await posts.findOne({ _id: a.continueOf, project: r.id, 'data.thread': a.thread }))
         ?.data
-    else if (!related) {
+    else if (!related && !repair) {
       const latest = await posts
         .find({ project: r.id, 'data.thread': a.thread, 'data.mode': { $ne: 'comment' } })
         .sort({ 'data.at': -1 })
@@ -187,25 +224,19 @@ export async function send(r: Room, user: User, a: Request) {
   const resume: TaskContext['resume'] = from && {
     goal: goal!,
     message: added,
-    stoppedBecause: from.reply.slice(0, 500),
+    stoppedBecause: from.reply.slice(0, 300),
+    log: stepLines(from.steps, 12),
     lastProgress: from.activity
       .findLast((e) => /^(?:Progress|Plan) · /.test(e))
       ?.replace(/^(?:Progress|Plan) · /, '')
       .slice(0, 500),
-    remainingErrors:
-      from.remaining?.slice(-600) ??
-      from.activity.findLast((e) => /^(?:Checks failed|Compilation failed)/.test(e))?.slice(0, 600),
     reset: continued!.conflicts.length
       ? continued!.conflicts.map((c) => (c.after ?? c.before)!.path)
       : undefined,
-    note: 'The user asked to continue this stopped attempt. If resume.message is present, it is what they just said: do that first, and follow it where it differs from the rest of the goal. Its unfinished draft is staged and in draftFiles. Finish resume.goal from it instead of starting over, and do not read those files again. diagnostics holds the checks it last failed. Files in resume.reset changed meanwhile and were left at their current version.',
+    note: 'The user asked to continue this stopped attempt. If resume.message is present, it is what they just said: do that first, and follow it where it differs from the rest of the goal. Its unfinished draft is staged and is the current text of the files. Finish resume.goal from it instead of starting over; log says what was done. Files in resume.reset changed meanwhile and were left at their current version.',
   }
   // Atomically claim a slot after the last awaited lookup.
-  ensure(
-    active < env.AI_CONCURRENCY && !Array.from(r.jobs.values()).some((j) => j.user === user.id),
-    'AI busy. Try again shortly.',
-    429,
-  )
+  ensure(!busy(), 'AI busy. Try again shortly.', 429)
   active++
   const abort = new AbortController()
   post.status = 'running'
@@ -231,6 +262,7 @@ export async function send(r: Room, user: User, a: Request) {
     abort,
     {
       request: goal ?? a.prompt,
+      suspects: repair?.suspects,
       resume,
       selection: a.selection,
       errors: a.errors,
@@ -246,8 +278,128 @@ export async function send(r: Room, user: User, a: Request) {
     .finally(() => {
       active--
       r.jobs.delete(id)
+      // A task in review mode is looked at once someone applies it.
+      if (a.mode === 'auto') void afterApply(r, id, user)
     })
   return { id }
+}
+
+// Rally looks at the running app once its changes are in, says what it saw, and repairs an app that is
+// clearly broken. viewer is the person who has the result in front of them.
+export async function afterApply(r: Room, id: string, viewer: User) {
+  if (!runtimes || env.AI_PAUSED || r.deleted || r.jobs.has(id)) return
+  if (!isWorkspaceProject(r.data.items)) return
+  const load = async () => (await posts.findOne({ _id: id, project: r.id }))?.data
+  try {
+    const post = await load()
+    if (post?.status !== 'applied' || !visible(post.changes)) return
+    const abort = new AbortController()
+    r.jobs.set(id, { user: viewer.id, abort, post, looking: true })
+    const progress = (now?: Progress) => {
+      post.progress = now
+      r.broadcast({ type: 'progress', id, progress: now })
+    }
+    let used = 0
+    let seen: Seen
+    try {
+      seen = await lookAt(r, post, viewer, {
+        signal: abort.signal,
+        progress: (phase) => progress({ phase }),
+        spent: ({ input, output }) => (used += input + output),
+      })
+    } catch (e) {
+      if (!abort.signal.aborted && !(e instanceof Problem)) logFault(e)
+      seen = {
+        unchecked: abort.signal.aborted
+          ? 'the check was stopped'
+          : e instanceof Problem
+            ? e.message.replace(/\.$/, '')
+            : 'the check did not finish',
+      }
+    } finally {
+      r.jobs.delete(id)
+      progress()
+    }
+    if (r.deleted) return
+    const round = post.repair?.round ?? 0
+    const tokens = (post.tokens ?? 0) + used
+    await r.run(async () => {
+      const now = await load()
+      if (!now) return
+      const said = report(seen, round)
+      const next = { ...now, tokens, reply: now.reply + '\n\n' + said, progress: undefined }
+      next.summary = [said.replaceAll('**', ''), now.summary].filter(Boolean).join('\n')
+      await r.put(next)
+    })
+    void r.showUsage().catch(logFault)
+    const total = (post.repair?.spent ?? 0) + tokens
+    // Rally only repairs what the page proves. The vision model once took white text on a dark green button
+    // for black, and the repair made it black.
+    if ('unchecked' in seen || seen.verdict === 'works' || !seen.proven || round >= maxRepairs) return
+    if (env.AI_TASK_TOKENS - total < repairTokens) return
+    // Someone may have changed or undone the work while Rally was looking.
+    const wrote = post.changes ?? []
+    const current = new Map(r.sources().map((f) => [f.id, f.text]))
+    if (wrote.some(({ after }) => after && !after.folder && current.get(after.id) !== after.text)) return
+    const files = [
+      ...new Set([
+        ...(post.repair?.files ?? []),
+        ...wrote.flatMap(({ after }) => (after && !after.folder ? [after.id] : [])),
+      ]),
+    ]
+    const errors = seen.errors.join('\n')
+    const involved = r.sources().filter((f) => files.includes(f.id) || errors.includes(f.path))
+    const tried = [
+      ...(post.repair?.tried ?? []),
+      // The reply names the changed files, then the cause that was found, then the checks.
+      ...(post.repair
+        ? [
+            post.reply
+              .replace(/^Prepared changes to (?:`[^`]*`(?:, )?)+\.\s*/, '')
+              .split(' `npm ')[0]
+              .slice(0, 400),
+          ]
+        : []),
+    ]
+    await r.run(() =>
+      send(
+        r,
+        post.actor,
+        {
+          type: 'send',
+          thread: post.thread,
+          model: post.model,
+          mode: post.mode === 'auto' ? 'auto' : 'review',
+          // The files it created are not in the scope of the first request, and are the likeliest cause.
+          files: [...new Set([...(post.scope ?? []), ...files])],
+          prompt: [
+            'The running app is broken after the last change. It shows: ' + seen.sees,
+            ...seen.problems.map((p) => '- ' + p),
+            ...tried.map((t) => 'An earlier repair is in the code and did not solve it: ' + t),
+            'Find the cause in the code and fix it with small edits. Keep everything else as it is.',
+          ].join('\n'),
+          errors:
+            [...seen.errors, seen.scene && 'What the page held at that moment:\n' + seen.scene]
+              .filter(Boolean)
+              .join('\n\n')
+              .slice(0, 5500) || undefined,
+        },
+        {
+          post: {
+            round: round + 1,
+            request: post.repair?.request ?? post.goal ?? post.prompt,
+            spent: total,
+            files,
+            tried,
+          },
+          suspects: suspects(involved, seen.sees + ' ' + seen.problems.join(' '), errors),
+        },
+      ),
+    )
+  } catch (e) {
+    // The changes are in and the reply stands. Only the look is missing.
+    if (!(e instanceof Problem)) logFault(e)
+  }
 }
 
 async function execute(
@@ -258,6 +410,7 @@ async function execute(
   abort: AbortController,
   request: {
     request: string
+    suspects?: string[]
     selection?: string
     errors?: string
     revision?: unknown
@@ -301,6 +454,10 @@ async function execute(
     else delete post.progress
     r.broadcast({ type: 'progress', id: post.id, progress: now })
   }
+  // A repair shares the allowance of the request it belongs to.
+  const tokensLeft = () =>
+    Math.min(env.AI_TASK_TOKENS - (post.repair?.spent ?? 0), post.repair ? repairAllowance : Infinity) -
+    (post.tokens ?? 0)
   const workspace = isWorkspaceProject(r.data.items)
   const files = (sources: Source[]) =>
     sources.filter((f) => !f.folder).map(({ path, text }) => ({ path, text }))
@@ -323,7 +480,7 @@ async function execute(
   let noTests = false
   let testsRequested = asksForTests(post.prompt)
   // The request asks Rally to add or write tests, so a draft must change a test file.
-  let testsToWrite = asksToWriteTests(post.prompt)
+  let testsToWrite = !post.repair && asksToWriteTests(post.prompt)
   const check = async (sources: Source[], changed?: string[]) => {
     noTests = false
     if (!isWorkspaceProject(sources)) return validateDraft(env.COMPILER_URL, sources, signal, changed)
@@ -356,14 +513,13 @@ async function execute(
         ]
       return []
     }
-    const failure =
-      result.install && result.install.exitCode !== 0
-        ? 'Installing dependencies failed:\n' + result.install.output
-        : command +
-          (result.timedOut ? ' timed out' : ' failed') +
-          ':\n' +
-          failureText(result.output, 1700)
-    return [{ message: failure.slice(-1900) }]
+    if (result.install && result.install.exitCode !== 0)
+      return [{ message: 'Installing dependencies failed:\n' + result.install.output.slice(-3000) }]
+    if (result.timedOut) return [{ message: command + ' timed out:\n' + result.output.slice(-1500) }]
+    return failures(
+      result.output,
+      sources.filter((f) => !f.folder).map((f) => f.path),
+    )
   }
   try {
     const rows = await posts
@@ -372,7 +528,7 @@ async function execute(
         { projection: { 'data.changes': 0, 'data.selection': 0, 'data.errors': 0 } },
       )
       .sort({ 'data.at': -1 })
-      .limit(200)
+      .limit(80)
       .toArray()
     // Recent project changes by anyone, so Rally remembers what changed and who changed it.
     const changeLog = (
@@ -382,7 +538,7 @@ async function execute(
           { projection: { 'data.changes.after.text': 0, 'data.changes.before.text': 0 } },
         )
         .sort({ 'data.revision': -1 })
-        .limit(15)
+        .limit(6)
         .toArray()
     )
       .reverse()
@@ -398,7 +554,13 @@ async function execute(
       (await existing(r.id)
         ?.logs()
         .catch(() => undefined)) ?? { state: 'off', running: false, browserErrors: [] }
-    const app = workspace && runtimes ? await appLogs() : undefined
+    // The opening message holds the end of them. read_logs returns more.
+    const logs = workspace && runtimes ? await appLogs() : undefined
+    const app = logs && {
+      ...logs,
+      console: logs.console?.slice(-2000),
+      browserErrors: logs.browserErrors.slice(-5),
+    }
     const secrets = workspace ? await secretNames(r.id) : []
     const context = {
       ...memoryContext(
@@ -415,7 +577,8 @@ async function execute(
     // A continued task works from its staged draft, not from earlier failed attempts.
     if (context.resume) context.retry = undefined
     testsRequested ||= asksForTests(context.retry?.editGoal ?? context.resume?.goal ?? '')
-    testsToWrite ||= asksToWriteTests(context.retry?.editGoal ?? context.resume?.goal ?? '')
+    testsToWrite ||=
+      !post.repair && asksToWriteTests(context.retry?.editGoal ?? context.resume?.goal ?? '')
     const result = await runAgent({
       resume: continued?.changes,
       steps: (post.steps = []),
@@ -440,7 +603,8 @@ async function execute(
       check,
       verify: !workspace || runtimes,
       verifyCommand: workspace && runtimes ? verifyCommand : undefined,
-      resolvePackage: workspace ? (name) => latestVersion(name, signal) : undefined,
+      resolvePackage: workspace ? (name) => resolvePackage(name, signal) : undefined,
+      tokensLeft,
       readLogs: workspace && runtimes ? appLogs : undefined,
       runCommand:
         workspace && runtimes
@@ -449,34 +613,41 @@ async function execute(
       ask: (type, input) =>
         askHelper(post.actor.id, type, input, {
           signal,
-          spent: (tokens) => (post.tokens = (post.tokens ?? 0) + tokens),
+          spent(tokens) {
+            post.tokens = (post.tokens ?? 0) + tokens.input + tokens.output
+            post.steps?.push({ stage: type, tokens })
+          },
         }),
-      async call(input, { final, stage, turns }) {
-        // A repair only returns small literal edits, after some reasoning.
-        const output = stage?.type === 'repair' ? Math.min(outputTokens, 8000) : outputTokens
+      async call(input, { final, stage, act, used }) {
+        // Small calls set aside a small reply, so a task is not stopped by tokens it would never use.
+        const most = Math.min(outputTokens, replyTokens[stage?.type ?? 'step'] ?? outputTokens)
         const retryEdit = !!context.retry?.editGoal
         const system = stage
           ? stageInstructions(stage, workspace)
           : instructions(plan, final, retryEdit, workspace)
-        const taskRemaining = env.AI_TASK_TOKENS - (post.tokens ?? 0)
-        const fit = (available: number) =>
-          fitRequest(
-            input,
-            (value, past) =>
-              stepRequest(catalogue[model], system, value, output, {
-                plan,
-                final,
-                retryEdit,
-                stage,
-                turns: past,
-              }),
-            available,
-            output,
-            contextLimit,
-            turns,
-          )
+        const taskRemaining = tokensLeft()
+        const make = (output: number) => (value: string) =>
+          stepRequest(catalogue[model], system, render(value), output, {
+            plan,
+            final,
+            retryEdit: retryEdit || !!request.suspects?.length,
+            act,
+            stage,
+          })
+        const fit = (available: number) => {
+          const judging = stage?.type === 'review'
+          try {
+            return fitRequest(input, make(most), available, most, contextLimit, judging)
+          } catch (error) {
+            // Near the end of an allowance a shorter reply is better than none.
+            if (!(error instanceof BudgetLimit) || most <= shortReply) throw error
+            return fitRequest(input, make(shortReply), available, shortReply, contextLimit, judging)
+          }
+        }
         let fitted = fit(taskRemaining)
         let inputTokens: number | undefined, cachedTokens: number | undefined
+        // Every request that reached the model, also one whose reply could not be used.
+        const spent = { input: 0, output: 0 }
         let settle: Awaited<ReturnType<typeof reserve>> | undefined
         let submitted = false,
           actual: number | undefined
@@ -530,6 +701,9 @@ async function execute(
                       actual = u.total
                       inputTokens = u.input
                       cachedTokens = u.cached
+                      spent.input += u.input ?? 0
+                      spent.output += u.total - (u.input ?? 0)
+                      used({ ...spent })
                     },
                     refused() {
                       submitted = false
@@ -560,21 +734,21 @@ async function execute(
             try {
               return JSON.parse(raw)
             } catch {
-              throw new BadReply('it was not valid JSON')
+              throw new BadReply('it was not valid JSON', finishedParts(raw))
             }
           }
         } finally {
           progress()
-          const { cost, prompt, input: fittedInput, turns: fittedTurns } = fitted
+          const { cost, prompt, input: fittedInput } = fitted
           post.tokens = (post.tokens ?? 0) + (actual ?? (submitted ? cost : 0))
           // Record the largest request: how much of the context window this task used.
-          const used = inputTokens ?? (submitted ? prompt : 0)
-          if (used && used > (post.context?.used ?? 0))
+          const size = inputTokens ?? (submitted ? prompt : 0)
+          if (size && size > (post.context?.used ?? 0))
             post.context = {
-              used,
+              used: size,
               window,
               cached: cachedTokens,
-              parts: contextParts(system, fittedInput, used, fittedTurns),
+              parts: contextParts(system, fittedInput, size),
             }
           if (actual !== undefined || !submitted) await settle?.(actual ?? 0)
           void r.showUsage().catch(logFault)

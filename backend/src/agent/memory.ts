@@ -8,6 +8,7 @@ import {
   type Post,
   type ProjectMemory,
   type User,
+  type Source,
 } from '@rally/shared'
 
 export function updateMemories(
@@ -43,6 +44,32 @@ export function updateMemories(
     },
     ...rest,
   ]
+}
+
+// The files that an app seen broken most likely owes it to: named by an error, then by what was seen,
+// then the ones that put the page together.
+export function suspects(
+  files: Pick<Source, 'path' | 'text' | 'folder'>[],
+  seen: string,
+  errors: string,
+) {
+  const words = new Set(seen.toLowerCase().match(/[a-z]{4,}/g))
+  const score = ({ path, text }: { path: string; text: string }) => {
+    const name = path.split('/').at(-1)!
+    const parts = name
+      .replace(/\.[^.]+$/, '')
+      .split(/(?=[A-Z])|[-_.]/)
+      .map((part) => part.toLowerCase())
+    return (
+      (errors.includes(name) ? 8 : 0) +
+      (parts.some((part) => words.has(part)) ? 4 : 0) +
+      (/<canvas|\.render\(|<Canvas|createRoot|export default/.test(text) ? 2 : 0)
+    )
+  }
+  return files
+    .filter((f) => !f.folder && /\.(?:[cm]?[jt]sx?|css|html|vue|svelte)$/.test(f.path))
+    .sort((a, b) => score(b) - score(a))
+    .map((f) => f.path)
 }
 
 // Digests live on their original posts. Status is always read from the live record.
@@ -153,29 +180,33 @@ function retryContext(post: Post, recent: Post[]) {
   }
 }
 
-// A past task's log for later requests: its notes, tools, command results and checks. The file text
-// it read is left out, because the files have changed since and projectFiles holds them as they are.
-function pastSteps(steps: unknown[] = []) {
-  const kept = (steps as Step[]).map(({ note, tools, saw, check }) => {
-    const commands = (saw as Record<string, any>[] | undefined)?.flatMap((s) =>
-      s.tool === 'run_command' && s.command
+// A past task's log for later requests, one short line for each step: its note, what it did, how its
+// commands ended and what the checks found. The files have changed since, so no code is kept.
+export function stepLines(steps: unknown[] = [], limit = 10) {
+  const lines = (steps as Step[]).flatMap(({ note, tools, saw, check }) => {
+    const commands = ((saw ?? []) as Record<string, any>[]).flatMap((s) =>
+      s.tool === 'run_command' && s.command && s.result?.exitCode !== undefined
         ? [
-            {
-              command: String(s.command).slice(0, 200),
-              exitCode: s.result?.exitCode,
-              output: String(s.result?.output ?? s.error ?? '').slice(-600) || undefined,
-            },
+            `\`${String(s.command).slice(0, 100)}\` exit ${s.result.exitCode}: ` +
+              String(s.result.output ?? '')
+                .trim()
+                .slice(-200),
           ]
         : [],
     )
-    return {
-      note,
-      tools,
-      commands: commands?.length ? commands : undefined,
-      check: check?.slice(0, 600),
-    }
+    const parts = [
+      tools
+        ?.filter((t) => !t.startsWith('run_command'))
+        .join(', ')
+        .slice(0, 200),
+      ...commands,
+      check && 'checks: ' + check.slice(0, 240),
+      note?.slice(0, 200),
+    ]
+    const line = parts.filter(Boolean).join(' — ').replace(/\s+/g, ' ')
+    return line ? [line] : []
   })
-  return kept.length ? kept : undefined
+  return lines.length ? lines.slice(-limit) : undefined
 }
 
 export type TaskContext = {
@@ -187,6 +218,8 @@ export type TaskContext = {
   // Workspace projects: the app's status, console and browser errors, and secret names.
   app?: unknown
   secrets?: string[]
+  // A repair after looking at the running app: the files the broken result came from, likeliest first.
+  suspects?: string[]
   // Continuing a stopped task: its goal, why it stopped, its last progress note and remaining
   // check errors. Its draft is already staged.
   resume?: {
@@ -198,13 +231,16 @@ export type TaskContext = {
     remainingErrors?: string
     reset?: string[]
     note: string
+    // What the stopped attempt did, one line per step.
+    log?: string[]
   }
 } & Partial<ReturnType<typeof memoryContext>>
 
 // Match exact filenames and component names locally. A short follow-up can
 // also point to a path from the last attempt or the last applied proposal.
 export function focusPaths(context: TaskContext, paths: string[]) {
-  const { request, retry, recent } = context
+  const { request, retry, recent, suspects } = context
+  if (suspects?.length) return suspects.filter((path) => paths.includes(path)).slice(0, 12)
   const text = request.toLowerCase()
   const words = new Set(text.match(/[\p{L}\p{N}_-]+/gu))
   const previous = recent?.at(-1)
@@ -221,54 +257,75 @@ export function focusPaths(context: TaskContext, paths: string[]) {
     return { path, score }
   })
   const best = Math.max(0, ...scores.map((s) => s.score))
-  return scores
-    .filter((s) => best && s.score === best)
-    .slice(0, 2)
-    .map((s) => s.path)
+  // A request that names files gets all of them, in the order it names them.
+  const place = (path: string) => {
+    const at = [path.toLowerCase(), path.split('/').at(-1)!.toLowerCase()].map((n) => text.indexOf(n))
+    return Math.min(...at.map((n) => (n < 0 ? Infinity : n)))
+  }
+  return best >= 4
+    ? scores
+        .filter((s) => s.score >= 4)
+        .sort((a, b) => place(a.path) - place(b.path))
+        .slice(0, 8)
+        .map((s) => s.path)
+    : scores
+        .filter((s) => best && s.score === best)
+        .slice(0, 2)
+        .map((s) => s.path)
 }
 
-// The conversation is sent in full, oldest first, like a chat transcript: every earlier turn in
-// this thread with its request, reply and outcome, including team comments and failed attempts.
-// When a request nears the context limit, fitRequest drops the oldest turns first, after the
-// short digests of turns beyond the transcript window.
-const transcriptTurns = 120
+// The conversation goes along with every step, so only its last turns keep their full text, oldest
+// first: request, reply, outcome and what Rally did. Older turns are shortened to one line each, and
+// still older ones to the digests that fit this request best. Chat answers from the conversation
+// itself, so it keeps more.
+const fullTurns = { chat: 8, task: 3 }
+const shortTurns = 12
 export function memoryContext(post: Post, recent: Post[], memories: ProjectMemory[] = []) {
   const thread = recent.filter((p) => p.thread === post.thread && p.status !== 'running')
   const notes = rank(memories, (m) => m.text, post.prompt)
     .slice(0, 10)
     .map((m) => m.text)
-  const older = thread
-    .slice(transcriptTurns)
-    .filter((p) => p.mode !== 'comment' && !['cancelled', 'failed', 'rejected'].includes(p.status))
-  const earlier = rank(older, (p) => p.digest ?? p.prompt, post.prompt)
-    .slice(0, 20)
+  const full = post.mode === 'chat' ? fullTurns.chat : fullTurns.task
+  const settled = (p: Post) =>
+    p.mode !== 'comment' && !['cancelled', 'failed', 'rejected'].includes(p.status)
+  const older = rank(
+    thread.slice(full + shortTurns).filter(settled),
+    (p) => p.digest ?? p.prompt,
+    post.prompt,
+  )
+    .slice(0, 8)
     .reverse()
   const retry = retryContext(post, recent)
+  const line = (p: Post) => ({
+    status: p.status,
+    summary: (p.digest ?? digest(p)).slice(0, 300),
+  })
   return {
     retry,
     projectGuidance: notes,
     earlier: retry?.editGoal
       ? []
-      : earlier.map((p) => ({ status: p.status, summary: p.digest ?? digest(p) })),
+      : [...older, ...thread.slice(full, full + shortTurns).reverse()].map(line),
     recent: thread
-      .slice(0, retry?.editGoal ? 1 : transcriptTurns)
-      .reverse()
-      .map((p) => {
+      .slice(0, retry?.editGoal ? 1 : full)
+      .map((p, i) => {
         // Unapplied attempts keep their outcome but never replay discarded text.
         const discarded = ['failed', 'cancelled', 'rejected'].includes(p.status)
+        // The last turn matters most: a follow-up usually refers to it.
+        const room = post.mode === 'chat' ? 5000 : i ? 1200 : 3500
         return {
-          by: p.actor.name,
+          by: p.repair ? 'Rally, after looking at the running app' : p.actor.name,
           mode: p.mode === 'comment' ? 'team comment' : p.mode,
-          request: p.prompt.slice(0, 6000),
-          reply: discarded ? undefined : p.reply.slice(0, 8000) || undefined,
+          request: p.prompt.slice(0, room),
+          reply: discarded ? undefined : p.reply.slice(0, room) || undefined,
           status: p.status,
           outcome: discarded ? p.activity.at(-1)?.slice(0, 300) : undefined,
           // What the task did: changed files with short diffs, commands and check results.
-          work: p.summary,
-          // Completed turns carry what they did. Failed attempts carry their outcome.
-          steps: discarded ? undefined : pastSteps(p.steps),
+          work: p.summary?.slice(0, i ? 700 : 1600),
+          steps: discarded || i > (post.mode === 'chat' ? 3 : 0) ? undefined : stepLines(p.steps),
         }
-      }),
+      })
+      .reverse(),
   }
 }
 

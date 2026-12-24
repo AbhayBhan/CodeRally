@@ -5,6 +5,8 @@ import { duration } from '../../utils/format'
 // What a running task is doing right now. Between model calls the last activity line tells.
 function doing({ progress, reply, activity }: Post) {
   if (progress?.phase === 'writing') return 'Writing ' + progress.path
+  if (progress?.phase === 'starting') return 'Starting the app'
+  if (progress?.phase === 'looking') return 'Looking at the running app'
   if (progress) return reply ? 'Replying' : 'Thinking'
   const last = activity.at(-1) ?? ''
   if (/^(Checking|Compiling)/.test(last)) return 'Checking the draft'

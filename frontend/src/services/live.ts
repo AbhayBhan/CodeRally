@@ -15,6 +15,7 @@ import {
   type DailyUsage,
   type ServerEvent,
   type User,
+  type View,
 } from '@rally/shared'
 import { api, fetchSourceArchive } from './api'
 
@@ -48,6 +49,8 @@ const remote = Symbol('remote')
 export class Live {
   state = initial
   docs = new Map<string, Y.Doc>()
+  // Set by an open Webview: takes a picture of the running app.
+  look?: (game?: boolean) => Promise<View | undefined>
   private queue: Pending[] = []
   private listeners = new Set<() => void>()
   private socket?: WebSocket
@@ -55,6 +58,8 @@ export class Live {
   private stopped = false
   private sent?: string
   private connected = false
+  // The picture Rally is waiting for.
+  private wanted?: string
   private timer?: number
   private saveTimer?: number
   private cache = Promise.resolve()
@@ -166,6 +171,17 @@ export class Live {
   send(event: ClientEvent) {
     if (this.connected && this.socket?.readyState === 1) this.socket.send(JSON.stringify(event))
   }
+  // A page in a hidden tab does not draw, so the picture waits until the member comes back.
+  private async show(id?: string, game?: boolean) {
+    this.wanted = id
+    if (!id) return
+    if (this.look)
+      while (document.hidden)
+        await new Promise((done) => document.addEventListener('visibilitychange', done, { once: true }))
+    if (this.wanted !== id) return
+    const view = await this.look?.(game).catch(() => undefined)
+    this.send({ type: 'looked', id, view })
+  }
   private flush() {
     if (!this.connected || this.sent) return
     const first = this.queue[0]
@@ -254,6 +270,9 @@ export class Live {
         break
       case 'runtime':
         this.patch({ runtime: e.runtime })
+        break
+      case 'look':
+        void this.show(e.id, e.game)
         break
       case 'ack':
         this.queue = this.queue.filter((q) => q.nonce !== e.nonce)

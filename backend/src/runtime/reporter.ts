@@ -1,9 +1,11 @@
 import { z } from 'zod'
+import { lookScript } from './look.ts'
 
 // The webview proxy adds this script to the running app's HTML pages, so errors in a member's
 // browser reach Rally and the Webview panel. It runs before the app's own scripts and only
 // observes: uncaught errors, unhandled rejections, console.error, failed resources and server
-// errors from fetch. Reports go to the same private preview origin and to the editor window.
+// errors from fetch. Reports go to the same private preview origin and to the editor window. The
+// editor can also ask it for a picture of the page.
 export const reporterPath = '/__rally/reporter.js'
 export const reportPath = '/__rally/report'
 
@@ -12,6 +14,7 @@ export function reporterScript(appOrigin: string) {
   if (window.__rallyReporter) return
   window.__rallyReporter = true
   const seen = new Set()
+  const problems = []
   let sent = 0
   const text = (v) => {
     try {
@@ -28,6 +31,7 @@ export function reporterScript(appOrigin: string) {
     seen.add(kind + message)
     sent++
     const problem = Object.assign({ kind, message, page: location.pathname + location.search }, extra)
+    problems.push(problem)
     try {
       if (parent !== window) parent.postMessage({ rally: 'problem', problem }, ${JSON.stringify(appOrigin)})
     } catch {}
@@ -43,7 +47,10 @@ export function reporterScript(appOrigin: string) {
       report('resource', 'Failed to load ' + local(el.src || el.href))
       return
     }
-    report('error', e.message || text(e.error), {
+    // Some errors reach the window without their own words.
+    const own = e.error && e.error.message
+    const message = own && !String(e.message).includes(own) ? 'Uncaught ' + e.error.name + ': ' + own : e.message
+    report('error', message || text(e.error), {
       source: e.filename ? local(e.filename) + ':' + e.lineno + ':' + e.colno : undefined,
       stack: e.error && e.error.stack ? String(e.error.stack).slice(0, 2000) : undefined,
     })
@@ -70,6 +77,7 @@ export function reporterScript(appOrigin: string) {
         return res
       })
     }
+${lookScript(appOrigin)}
 })()
 `
 }

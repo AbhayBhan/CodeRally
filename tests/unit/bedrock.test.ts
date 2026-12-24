@@ -4,7 +4,12 @@ import { BadReply, OutputLimit } from '../../backend/src/agent/budget.ts'
 import { sendStep, stepRequest, Throttled } from '../../backend/src/agent/bedrock.ts'
 import { catalogue, choices, companyTokens, helperModel } from '../../backend/src/agent/models.ts'
 import { readCompletions } from '../../backend/src/agent/completions.ts'
-import { readEvents, type Callbacks, type StepOptions } from '../../backend/src/agent/step.ts'
+import {
+  finishedParts,
+  readEvents,
+  type Callbacks,
+  type StepOptions,
+} from '../../backend/src/agent/step.ts'
 
 const qwen = 'qwen3-coder-next'
 const names = Object.keys(catalogue)
@@ -101,6 +106,24 @@ test('conversations are named by a small model nobody can choose', () => {
   assert.equal(body.model, 'openai.gpt-oss-20b')
   assert.equal(body.reasoning_effort, 'low')
   assert.match(JSON.stringify(body.tools), /"title"/)
+})
+
+test('a reply cut off at the output limit keeps the parts that were complete', () => {
+  const file = (path: string, text: string) => ({ tool: 'create_file', path, text })
+  const tools = [file('src/a.ts', 'const a = "}], {"\n'), file('src/b.ts', 'export {}')]
+  const raw = JSON.stringify({ kind: 'finish', tools, message: 'Added both files.', next: '' })
+  // In the second file: the first one stays, and the step cannot count as finished.
+  assert.deepEqual(finishedParts(raw.slice(0, raw.indexOf('src/b.ts') + 4)), {
+    kind: 'continue',
+    tools: [tools[0]],
+  })
+  // In the closing note: all the work is there.
+  assert.deepEqual(finishedParts(raw.slice(0, raw.indexOf('both'))), { kind: 'finish', tools })
+  // A planned group maps paths to text.
+  const group = JSON.stringify({ files: { 'src/a.ts': 'a, "b"', 'src/b.ts': 'c' } })
+  assert.deepEqual(finishedParts(group.slice(0, -5))?.files, { 'src/a.ts': 'a, "b"' })
+  assert.deepEqual(finishedParts('{"kind":"continue","tools":[{"tool":"create_fi')?.tools, undefined)
+  assert.equal(finishedParts(''), undefined)
 })
 
 test('requests go to Bedrock in the chosen region, with the key only in a header', async (t) => {
@@ -278,19 +301,44 @@ test('a file group request is limited to its own paths', () => {
   }
 })
 
-test('earlier steps are replayed as a conversation', () => {
-  const turns = [
-    { input: '{"request":"Fix it"}', step: { kind: 'continue', tools: [], message: 'Reading' } },
-    { input: '{"results":[1]}', step: { kind: 'continue', tools: [], message: 'Editing' } },
-  ]
-  const rebuilt = request(qwen, { turns }, '{"results":[2]}').body.messages
+test('every step is one message, with code as plain text and the state after it', async () => {
+  const { render } = await import('../../backend/src/agent/view.ts')
+  const text = 'const greeting = "hi"\nexport default greeting'
+  const input = JSON.stringify({
+    files: [
+      { path: 'src/a.ts', text },
+      { path: 'src/long.ts', text: 'export const x = 1', lines: '40-40 of 300' },
+    ],
+    outline: [{ path: 'src/b.ts', lines: 90, outline: '3 export function total(a: number)' }],
+    paths: ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/long.ts'],
+    request: 'Fix it',
+    recent: [],
+    log: ['read src/a.ts'],
+    staged: [],
+    nextStep: 'Make the edits now.',
+  })
+  const { messages } = request(qwen, {}, render(input)).body
   assert.deepEqual(
-    rebuilt.map((m: { role: string }) => m.role),
-    ['system', 'user', 'assistant', 'tool', 'assistant', 'tool'],
+    messages.map((m: { role: string }) => m.role),
+    ['system', 'user'],
   )
-  assert.equal(rebuilt[5].tool_call_id, rebuilt[4].tool_calls[0].id)
-  // Mistral refuses any other form.
-  assert.match(rebuilt[5].tool_call_id, /^[a-zA-Z0-9]{9}$/)
+  const [, { content }] = messages
+  assert.ok(content.includes('<file path="src/a.ts">\n' + text + '\n</file>'))
+  assert.match(content, /<file path="src\/long\.ts" lines="40-40 of 300">/)
+  assert.match(content, /src\/b\.ts \(90 lines\)\n3 export function total/)
+  // Files that are neither shown nor outlined are still listed.
+  assert.match(content, /<other_paths>\nsrc\/c\.ts\n<\/other_paths>/)
+  // The request and what is still open come last, in plain words. Empty fields are left out.
+  assert.ok(
+    content.endsWith(
+      '<state>\n{"log":["read src/a.ts"]}\n</state>\n<request>\nFix it\n</request>\n' +
+        'You have not changed any file in this task yet.\nMake the edits now.',
+    ),
+  )
+  assert.match(
+    render(JSON.stringify({ request: 'Fix it', staged: ['src/a.ts'] })),
+    /Files you changed in this task so far: src\/a\.ts\.$/,
+  )
 })
 
 test('an output limit records billed usage and never executes incomplete tool arguments', async () => {

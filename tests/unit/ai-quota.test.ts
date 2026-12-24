@@ -53,6 +53,13 @@ function mockStore(t: TestContext) {
   )
 }
 
+test('one request may use 300,000 tokens unless the operator sets another limit', async () => {
+  const { env } = await import('../../backend/src/config.ts')
+  const { readFileSync } = await import('node:fs')
+  assert.equal(env.AI_TASK_TOKENS, 300_000)
+  assert.match(readFileSync('.env.example', 'utf8'), /^AI_TASK_TOKENS=300000$/m)
+})
+
 test('two customers share one model, one request at a time in turn', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
   mockStore(t)
@@ -72,19 +79,19 @@ test('two customers share one model, one request at a time in turn', async (t) =
   const requests: { at: number; prompt: string }[] = []
   let finishFirst!: () => void
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
-    // The instructions, the opening message, then each step and what it returned.
+    // The instructions, then one message with the state of the task and the request.
     const { messages } = JSON.parse(String(init.body))
-    requests.push({
-      at: Date.now(),
-      prompt: JSON.parse(messages[1].content).request,
-    })
+    const block = (name: string) =>
+      messages[1].content.match(new RegExp(`<${name}>\\n([^]*)\\n</${name}>`))[1]
+    const state = JSON.parse(block('state'))
+    requests.push({ at: Date.now(), prompt: block('request') })
     if (requests.length === 1)
       await new Promise<void>((resolve) => {
         finishFirst = resolve
       })
     init.signal?.throwIfAborted()
     return stepResponse(
-      messages.length > 2
+      state.results
         ? {
             kind: 'plan',
             tools: [],

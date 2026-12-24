@@ -1,3 +1,4 @@
+import type { z } from 'zod'
 import {
   entry,
   bytes,
@@ -8,26 +9,34 @@ import {
   type Diagnostic,
   type Change,
 } from '@rally/shared'
-import { brokenReply } from './replies.ts'
-import { Draft, stepSchema, type Tool } from './tools.ts'
-import { fingerprint, type Check } from './compile.ts'
+import { autofix, culprit, missingHint } from './autofix.ts'
 import {
-  BadReply,
-  BudgetLimit,
-  OutputLimit,
-  estimateTokens,
-  logFault,
-  trimResults,
-  type Turn,
-} from './budget.ts'
-import { Deprecated } from './packages.ts'
+  callHints,
+  libraryFacts,
+  lookupCommand,
+  readLookup,
+  typeHints,
+  wanted,
+  type Declared,
+} from './declarations.ts'
+import { brokenReply } from './replies.ts'
+import { Draft, Skipped, stepSchema, type Tool } from './tools.ts'
+import { fingerprint, type Check } from './compile.ts'
+import { BadReply, BudgetLimit, OutputLimit, estimateTokens, logFault, trimResults } from './budget.ts'
+import { Deprecated, packageNotes, type Resolved } from './packages.ts'
 import { focusPaths, type TaskContext } from './memory.ts'
+import { errorText, failures as parseErrors, listErrors } from './test-output.ts'
+import { installed, isBareInstall, isCheck, isServer } from './commands.ts'
+import { errorView, joined, lockfile, outlined, typesIn, viewOf, type Range, type View } from './view.ts'
 import {
   BuildPlan,
   appRequest,
   freshApp,
+  mendParts,
   repairTools,
   reviewSchema,
+  reviseTools,
+  rewriteTools,
   stageSchema,
   type CallStage,
   type Stage,
@@ -35,18 +44,23 @@ import {
 import type { AskHelper, HelperAnswer } from './helper.ts'
 import {
   announcesEdits,
+  blankCanvas,
+  declaredGlobals,
+  drawsItself,
   errorGroups,
   firstError,
   importedFiles,
+  syntaxError,
   importHint,
+  nestedHooks,
   promisesMore,
   readsForQuestion,
   requestsFileRead,
   unconnected,
+  withoutStrictMode,
 } from './heuristics.ts'
 
 const readTools = new Set<string>(['read_file', 'list_files', 'search_files', 'get_diff', 'read_logs'])
-const lockfile = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/
 
 type CommandOutput = {
   exitCode: number | null
@@ -57,10 +71,14 @@ type CommandOutput = {
   deletes: string[]
   seconds: number
 }
-type CommandObservation = Pick<CommandOutput, 'exitCode' | 'timedOut' | 'output' | 'install'> & {
+type CommandObservation = Partial<
+  Pick<CommandOutput, 'exitCode' | 'timedOut' | 'output' | 'install'>
+> & {
   command: string
-  changed: string[]
+  changed?: string[]
   rejected?: string[]
+  // Why the command was answered without running it.
+  note?: string
 }
 type Result = {
   // stopped: the task ended on a limit or failed check with an unfinished draft to continue from.
@@ -74,21 +92,45 @@ type Result = {
   // The full failing check output of a stopped draft.
   checkOutput?: string
 }
-// One step of a task's working log, kept for later turns of the conversation.
-export type Step = { note?: string; tools?: string[]; saw?: unknown[]; check?: string }
+// What one model call cost, as Bedrock counted it.
+export type Spent = { input: number; output: number }
+// One step of a task's working log, kept for later turns of the conversation. It stays on the server.
+export type Step = {
+  note?: string
+  // The kind of call, when it was not an ordinary step.
+  stage?: string
+  tools?: string[]
+  saw?: unknown[]
+  check?: string
+  tokens?: Spent
+}
 // A task's log stays under this many characters; the oldest steps go first.
 const stepLogChars = 150_000
 // One tool result sent to the model, in characters of JSON. Longer results are cut.
-const resultChars = 60_000
-// A task's conversation above this many tokens starts over from its current draft, because every
-// step sends the whole conversation again. Smaller context windows reach their own limit first.
-const maxTurnTokens = 120_000
+const resultChars = 24_000
+// Tokens of project text one request may hold: files the task is about, files the model opened to plan
+// or chat, and the code around errors in a repair.
+const stepFiles = 11_000
+const neededFiles = 20_000
+const readingFiles = 26_000
+const repairFiles = 14_000
+// The whole files a search for a cause may read.
+const mendFiles = 16_000
+const app = 'src/App.tsx'
+// Steps that a file stays in view after it was opened or last changed.
+const inView = 4
+// A draft with fewer changed lines than this is not reviewed: the review would cost more than the edit.
+const smallEdit = 120
+// Longer files are changed by edits. Writing one again would fill the reply.
+const longestRewrite = 600
+// A longer request than this has many parts, so even a small draft for it is reviewed.
+const longRequest = 1500
+// With fewer tokens left than this, the task is told to finish with what matters most.
+const nearlySpent = 45_000
 // Steps that leave a failing draft unchanged before Rally takes a fresh look at the error, and before
 // it stops because that did not help either.
 const circling = 3
 const stuckSteps = 7
-// Room for the instructions and the step schema in each request.
-const promptTokens = 10_000
 type Options = {
   plan: boolean
   base: Source[]
@@ -97,12 +139,14 @@ type Options = {
   calls: number
   tools: number
   repairs: number
-  // Send input as the next message of the conversation in turns. final marks a step that must end
-  // the task. A stage is a separate call with its own response format and no earlier turns.
+  // Send input, the whole state of the task as JSON, and return the step. final marks a step that must
+  // end the task. A stage is a call with its own response format. used receives what the call cost.
   call: (
     input: string,
-    options: { final: boolean; stage?: CallStage; turns: Turn[] },
+    options: { final: boolean; stage?: CallStage; act?: boolean; used: (spent: Spent) => void },
   ) => Promise<unknown>
+  // Tokens this task may still use.
+  tokensLeft?: () => number
   // Ask a small, fast model to make one decision. Everything works without an answer.
   ask?: AskHelper
   outputTokens?: number
@@ -113,8 +157,8 @@ type Options = {
   chat?: boolean
   // Input tokens allowed per model call. Project files may use half of it.
   contextTokens: number
-  // Workspace projects only: the current published version of an npm package.
-  resolvePackage?: (name: string) => Promise<string>
+  // Workspace projects only: the current published version of an npm package, and its types package.
+  resolvePackage?: (name: string) => Promise<Resolved>
   // Workspace projects only: the app's current status, console output and browser errors.
   readLogs?: () => Promise<unknown>
   // Workspace projects only: run a shell command in a private copy containing these files.
@@ -139,29 +183,21 @@ type Options = {
 }
 export async function runAgent(o: Options): Promise<Result> {
   let draft = new Draft(o.base, o.scope)
-  const retryEdit = !!o.context.retry?.editGoal
+  // A repair of an app that was seen broken has to change something, too.
+  const mustEdit = !!o.context.suspects?.length
+  const retryEdit = !!o.context.retry?.editGoal || mustEdit
   const schema = stepSchema(o.plan, false, retryEdit)
   const focus = focusPaths(o.context, draft.paths)
-  // Project files go in context up front, as other coding assistants do, so the agent and chat
-  // already know the code and spend no steps reading it. Lockfiles stay out. When a project is
-  // too large, the files named in the request come first, then smaller files, within half the
-  // request limit. Sorted by path, they form a stable prefix that providers can cache.
-  const projectFiles: { path: string; text: string }[] = []
-  let fileBudget = Math.floor(o.contextTokens * 0.5)
-  const files = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
-  files.sort(
-    (a, b) =>
-      Number(focus.includes(b.path)) - Number(focus.includes(a.path)) || a.text.length - b.text.length,
-  )
-  for (const f of files) {
-    const size = estimateTokens(f.text) + 16
-    if (size > fileBudget) continue
-    fileBudget -= size
-    projectFiles.push({ path: f.path, text: f.text })
-  }
-  projectFiles.sort((a, b) => a.path.localeCompare(b.path))
-  draft.know(projectFiles.map((f) => f.path))
-  const inContext = (files: { path: string; text: string }[]) => (files.length ? files : undefined)
+  const brief = o.context.resume?.goal ?? o.context.retry?.editGoal ?? o.context.request
+  // Room for project text in one request. Small context windows give it at most half.
+  const fileRoom = (tokens: number) => Math.min(tokens, Math.floor(o.contextTokens / 2))
+  // Files and line ranges in view, the latest first, and the step that opened each.
+  let opened = new Map<string, { lines: Range[] | true; at: number }>()
+  let stepNumber = 0
+  // The files the current message shows whole.
+  let shownWhole = new Set<string>()
+  // Files the request names stay in view until this task rewrites them.
+  const rewritten = new Set<string>()
   if (o.resume?.length && !o.plan && !o.chat) {
     const skipped = draft.restore(o.resume)
     o.activity(
@@ -171,18 +207,27 @@ export async function runAgent(o: Options): Promise<Result> {
         (skipped.length ? ' · skipped read-only ' + skipped.join(', ') : ''),
     )
   }
+  // The working log: what each step said, called, saw and checked. Writes keep only their path and
+  // whether they changed anything; long results are cut.
+  let step: Step | undefined
+  let logged = 0
   // Chat is a normal conversation: one model call with no tools, no draft and no checks.
   if (o.chat) {
     o.guard()
     const response = await o.call(
       JSON.stringify({
+        ...viewOf(draft.sources, {
+          open: new Map(),
+          focus,
+          request: o.context.request,
+          budget: fileRoom(readingFiles),
+        }),
         earlier: o.context.earlier,
         recent: o.context.recent,
-        projectFiles: inContext(projectFiles),
         ...o.context,
         paths: draft.paths,
       }),
-      { final: false, stage: { type: 'chat' }, turns: [] },
+      { final: false, stage: { type: 'chat' }, used: (tokens) => record({ stage: 'chat', tokens }) },
     )
     o.guard()
     const parsed = stageSchema({ type: 'chat' }).safeParse(response)
@@ -199,22 +244,45 @@ export async function runAgent(o: Options): Promise<Result> {
       suggestion: parsed.data.suggestion.trim() || undefined,
     }
   }
-  // The task so far as a conversation: each message and the step the model answered with. The model
-  // sees its own work and what every tool returned, so it builds on earlier steps.
-  let turns: Turn[] = []
+  // Everything this task did, one line per step. It replaces the earlier messages, which are never sent
+  // again, so it has to say what changed, what each command returned and what the checks found.
+  const journal: string[] = o.context.resume?.log?.slice(-12) ?? []
+  const jot = (line: string) => {
+    journal.push(line.replace(/\s+/g, ' ').slice(0, 360))
+    if (journal.length > 40) journal.splice(1, 1)
+  }
   // What the last step's tools returned. The next message sends it once.
   let results: { tool: string; path?: string; [key: string]: unknown }[] = []
   let omitted = 0
-  const resultBytes = Math.min(150_000, Math.max(26_000, Math.floor(o.contextTokens * 0.25) * 3))
+  const resultBytes = 36_000
   let plan = '',
     remaining = o.tools,
     attempts = 0,
     checked = -1,
     errors: Diagnostic[] = []
+  // Failed checks so far, and how many errors the last one found. Only repairs that do not help count
+  // toward the limit.
+  let failed = 0
+  // The fewest errors any check of this draft left. Falling below it is progress.
+  let fewest = Infinity
+  // What the installed packages declare for the names in the last errors.
+  let declared: Declared[] = []
+  let lastCount = Infinity
+  let hadSyntax = false
+  // Whether the model called the draft complete. Once its errors are fixed, it goes on to review.
+  let claimed = false
+  // The draft whose repair did not work out. A normal step, with every tool, takes over.
+  let repairMissed = -1
+  // The draft before the repair being checked, to go back to when the repair made things worse.
+  let undo: { draft: Draft; errors: Diagnostic[]; rewrote?: string[] } | undefined
+  // Files whose last repair was undone or missed, and how often each file was rewritten.
+  const stubborn = new Set<string>()
+  const rewrites = new Map<string, number>()
   // A continued draft starts with the errors it stopped on, so the first step can fix them.
   if (o.resume?.length && o.resumeErrors && draft.changes.length) {
-    errors = [{ message: o.resumeErrors }]
+    errors = parseErrors(o.resumeErrors, draft.paths)
     checked = draft.version
+    lastCount = errors.length
   }
   // Going in circles: errors that were still there after a fix, or steps that keep looking at a failing
   // draft without changing it. Then Rally tells the model so and gets a second opinion.
@@ -226,6 +294,7 @@ export async function runAgent(o: Options): Promise<Result> {
   let answered = false
   let looked = -1
   let opinions: HelperAnswer<'unstick'>[] = []
+  let asked = 0
   // The opinion on the draft last looked at.
   let advice: HelperAnswer<'unstick'> | undefined
   let suggestion: string | undefined
@@ -242,12 +311,39 @@ export async function runAgent(o: Options): Promise<Result> {
   // Set when a finish staged only package changes. Asked once per task.
   let askedForCode = false
   let askedToConnect = false
+  let askedForCanvas = false
+  let askedForStart = false
+  let settled = false
+  // Steps left that look for a cause in whole files: at once when the running app is broken, and one
+  // time when small repairs do not get a draft past its checks.
+  let mends = mustEdit ? 3 : 0
+  let mended = mustEdit
+  // The cause it named last.
+  let guess = ''
+  // Files it asked to see.
+  let toShow: string[] = []
   // Consecutive steps whose tools only re-read what is already in context.
   let idle = 0
+  // The last step only asked for files that its message already showed in full.
+  let reread = false
   // The latest review of the draft against the request, and the items it found not done.
-  let reviews = 0,
-    reviewed = -1
-  let verdict: { item: string; status: string; note: string }[] | undefined
+  let reviews = 0
+  let verdict: z.infer<typeof reviewSchema>['items'] | undefined
+  // Items worked on after the review, which looked at the draft before that.
+  let redone = new Set<string>()
+  let reviewed = -1
+  // The last reply was cut off, and what it finished was kept.
+  let cutShort = false
+  // Files the request names that are still to be written again, a group of them in each call. Models
+  // change a few of many files, say that they changed them all and then go in circles. Given the files
+  // one group at a time they do the work.
+  let revising: string[] = []
+  let revised = false
+  let revisionMisses = 0
+  // What a review found missing in them.
+  let missing: string | undefined
+  // How many files the request names were still unchanged when the model last said it was finished.
+  let leftBefore = Infinity
   // How often a finish said work remains. The next request asks for the rest, at most three times.
   let unfinished = 0
   // Consecutive responses cut off at the output limit. Each retry asks for a smaller batch.
@@ -258,7 +354,6 @@ export async function runAgent(o: Options): Promise<Result> {
   // Consecutive steps that only read or searched.
   let looks = 0
   let progressNote = ''
-  const notes: string[] = []
   // The model's note on a finish with edits: what changed and what it left out.
   let finishNote = ''
   // The draft when the model last called it done and it passed its checks. If work after that ends
@@ -289,10 +384,6 @@ export async function runAgent(o: Options): Promise<Result> {
     }
     log(value)
   }
-  // The working log: what each step said, called, saw and checked. Writes keep only their path and
-  // whether they changed anything; long results are cut.
-  let step: Step | undefined
-  let logged = 0
   function record(entry: Step) {
     if (!o.steps) return
     o.steps.push(entry)
@@ -341,9 +432,34 @@ export async function runAgent(o: Options): Promise<Result> {
       text.trim() && text.length <= 4000,
       'Commands are limited to 4,000 characters. Change files with edit_file or write_file instead.',
     )
+    const shown = commandLabel(text)
+    // Some commands never help here. Answer them without running anything.
+    if (isServer(text)) {
+      o.activity('Skipped ' + shown + ' · servers cannot run here')
+      return {
+        command: text,
+        note: 'Not run: it starts a server that never ends. The team runs the app with Run after your changes are applied. Checks run when you finish.',
+      }
+    }
+    if (isBareInstall(text) && draft.changes.some((c) => c.after?.path === 'package.json')) {
+      o.activity('Skipped ' + shown + ' · dependencies install with the checks')
+      return {
+        command: text,
+        note: 'Not needed: the checks and the next Run install everything in package.json.',
+      }
+    }
+    // The project's own checks report type errors that a build alone hides, and need no command.
+    if (o.verifyCommand?.(draft.sources) && draft.changes.length && isCheck(text)) {
+      await compile(false)
+      return {
+        command: text,
+        note: errors.length
+          ? 'The project checks failed. errors lists everything they found.'
+          : 'typecheck, test and build all pass on the current draft. Finish if nothing is left to do.',
+      }
+    }
     ensure(++commands <= 8, 'Command limit reached for this task. Finish with the current draft.')
     o.guard()
-    const shown = commandLabel(text)
     o.activity('Running ' + shown)
     const r = await o.runCommand(
       draft.sources.filter((f) => !f.folder).map(({ path, text }) => ({ path, text })),
@@ -351,6 +467,9 @@ export async function runAgent(o: Options): Promise<Result> {
     )
     o.guard()
     const { changed, rejected } = draft.applyCommand(r.files, r.deletes)
+    if (r.exitCode === 0)
+      for (const name of installed(text))
+        await addTypes(name, await resolvePackage(name).catch(() => {}))
     ran.push(shown + (r.timedOut ? ' timed out' : ' exited ' + r.exitCode))
     o.activity(
       'Ran ' +
@@ -376,6 +495,30 @@ export async function runAgent(o: Options): Promise<Result> {
       rejected: rejected.length ? rejected : undefined,
     }
   }
+  // A package without its own types fails every type check until its types are there too.
+  async function addTypes(name: string, found: Resolved | void) {
+    o.guard()
+    const manifest = draft.sources.find((f) => f.path === 'package.json')?.text ?? ''
+    if (
+      !found?.types ||
+      !manifest.includes('"typescript"') ||
+      manifest.includes(`"${found.types.name}"`)
+    )
+      return
+    try {
+      draft.addPackage(found.types.name, found.types.version, true)
+      o.activity('Added package ' + found.types.name + ' · types for ' + name)
+      return found.types.name
+    } catch (e) {
+      if (!(e instanceof Problem)) throw e
+    }
+  }
+  // Pin a package at its current version, with its types.
+  async function addPackage(name: string) {
+    const found = await resolvePackage(name)
+    const result = draft.addPackage(name, found.version, name.startsWith('@types/'))
+    return { ...result, types: await addTypes(name, found) }
+  }
   function resolvePackage(name: string) {
     ensure(
       o.resolvePackage,
@@ -384,9 +527,14 @@ export async function runAgent(o: Options): Promise<Result> {
     o.guard()
     return o.resolvePackage(name)
   }
-  async function compile() {
+  // counts is false for a check the model asked for while still working, which is not a repair.
+  async function compile(counts = true) {
     if (checked === draft.version) return
     ensure(draft.changes.length, 'There are no draft changes to compile.')
+    for (const { from, to } of draft.renameJsx()) {
+      o.activity(`Renamed ${from} to ${to} · it contains JSX`)
+      jot(`The server renamed ${from} to ${to}, because it contains JSX`)
+    }
     if (o.verify === false) {
       checked = draft.version
       errors = []
@@ -402,19 +550,42 @@ export async function runAgent(o: Options): Promise<Result> {
       return
     }
     builds++
-    ensure(builds <= o.repairs + 2, 'Private compilation limit reached.')
+    ensure(builds <= o.repairs * 4 + 6, 'Private compilation limit reached.')
     o.guard()
     o.activity(command ? 'Checking a private copy · ' + command : 'Compiling private draft')
     const changed = draft.changes.flatMap((c) => (c.after && !c.after.folder ? [c.after.path] : []))
-    errors = (await o.check(draft.sources, changed)).slice(0, 5)
+    const inspectDraft = async () => [
+      ...(await o.check(draft.sources, changed)),
+      ...draft.sources
+        .filter((f) => changed.includes(f.path))
+        .flatMap((f) => [...nestedHooks(f), ...declaredGlobals(f, draft.sources)]),
+    ]
+    errors = await inspectDraft()
     o.guard()
+    // Fix what follows from the errors alone, then check again. Both are free.
+    for (let round = 0; errors.length && round < 4; round++) {
+      const fixes = autofix(draft.sources, errors, new Set(changed))
+      if (!fixes.length) break
+      for (const { path, text } of fixes) draft.amend(path, text)
+      const notes = fixes.flatMap((f) => f.notes.map((note) => `${f.path}: ${note}`))
+      o.activity(`Fixed without the model · ${notes.slice(0, 6).join(' · ')}`)
+      jot('The server fixed ' + notes.join('; '))
+      errors = await inspectDraft()
+      o.guard()
+    }
     checked = draft.version
     lastCheck = command
     record({
       check:
-        (command ?? 'compile') +
-        (errors.length ? ' failed: ' + errors[0].message.slice(-1500) : ' passed'),
+        (command ?? 'compile') + (errors.length ? ' failed: ' + listErrors(errors, 1500) : ' passed'),
     })
+    const files = [...new Set(errors.flatMap((e) => e.path ?? []))]
+    jot(
+      errors.length
+        ? `Checks failed with ${errors.length} ${errors.length === 1 ? 'error' : 'errors'}` +
+            (files.length ? ' in ' + files.slice(0, 6).join(', ') : '')
+        : 'Checks passed.',
+    )
     const found = errorGroups(errors)
     // Fewer errors of a kind is progress, not a circle.
     survived = [...found].flatMap(([key, { count, text }]) =>
@@ -422,14 +593,16 @@ export async function runAgent(o: Options): Promise<Result> {
     )
     lastErrors = found
     stuck = -1
-    if (!errors.length) o.activity(command ? 'Checks passed' : 'Private bundle compiled successfully')
-    else {
+    if (!errors.length) {
+      undo = undefined
+      o.activity(command ? 'Checks passed' : 'Private bundle compiled successfully')
+    } else {
       failures = [...new Set([...failures, ...[...found.values()].map((e) => e.text)])].slice(-12)
-      attempts++
       const first = errors[0]
       o.activity(
         [
           command ? 'Checks failed' : 'Compilation failed',
+          errors.length > 1 && errors.length + ' errors',
           first.path,
           first.line,
           first.message.slice(0, 300),
@@ -437,12 +610,54 @@ export async function runAgent(o: Options): Promise<Result> {
           .filter(Boolean)
           .join(' · '),
       )
-      ensure(attempts <= o.repairs, 'Compilation failed after the allowed repairs.')
+      // Fewer errors, or only new ones, means the last repair worked. TypeScript reports no type errors
+      // until the syntax is right, so meeting them for the first time is progress whatever their number.
+      const syntax = errors.some((e) => syntaxError.test(e.message))
+      const before = undo
+      undo = undefined
+      // New declarations in a rewritten file can add errors to its callers, which come next. What
+      // matters then is whether the file itself got better.
+      const own = (list: Diagnostic[]) =>
+        list.filter((e) => before!.rewrote!.includes(e.path ?? '')).length
+      const better = before?.rewrote && own(errors) < own(before.errors)
+      if (
+        before &&
+        (syntax
+          ? !hadSyntax
+          : !hadSyntax && !better && errors.length > lastCount + (before.rewrote ? 0 : 2))
+      ) {
+        o.activity('That repair made it worse. Undoing it.')
+        jot(
+          `That repair caused ${errors.length} errors, such as ${first.message.slice(0, 100)}, so it was undone`,
+        )
+        for (const path of new Set(before.errors.flatMap((e) => e.path ?? []))) stubborn.add(path)
+        const version = draft.version + 1
+        draft = before.draft
+        draft.version = checked = version
+        errors = before.errors
+        lastErrors = errorGroups(errors)
+        survived = [...lastErrors.values()].map((e) => e.text)
+        failed++
+        attempts++
+        limitRepairs()
+        return
+      }
+      if (hadSyntax && !syntax) {
+        attempts = failed = 0
+        fewest = Infinity
+      } else if (counts) {
+        failed++
+        // Only repairs in a row that do not help count toward the limit.
+        if (errors.length < fewest) attempts = 0
+        else if (!better && errors.length >= lastCount && survived.length) attempts++
+      }
+      if (!syntax) fewest = Math.min(fewest, errors.length)
+      hadSyntax = syntax
+      lastCount = errors.length
+      if (counts) limitRepairs()
+      await lookUp()
     }
   }
-  // The reply is written before review, so describe what happens once the changes are applied.
-  const afterApply =
-    ' Once applied, a running app updates on its own, reinstalling and restarting when dependencies change. Otherwise press Run.'
   async function proposal(reason?: string): Promise<Result> {
     o.guard()
     const changes = draft.changes
@@ -467,62 +682,173 @@ export async function runAgent(o: Options): Promise<Result> {
             paths +
             '. The task may be incomplete: review and apply this part, or press Continue to finish it.'
           : 'Prepared changes to ' + paths + '.') +
-        // A current review replaces the model's own account, which can overstate the work.
-        (verdict && reviewed === draft.version ? '' : finishNote ? ' ' + finishNote : '') +
+        // A review replaces the model's own account, which can overstate the work.
+        (verdict ? '' : finishNote ? ' ' + finishNote : '') +
+        (unchangedFiles().length
+          ? ` **Not changed, although the request names them:** ${unchangedFiles()
+              .map((path) => '`' + path + '`')
+              .join(', ')}.`
+          : '') +
         (o.verify === false
           ? ' Not compiled or run. Press Run to check the result.'
           : o.verifyCommand
             ? lastCheck
-              ? ' `' + lastCheck + '` passed in a private copy.' + afterApply
-              : ' Not checked: the project has no typecheck, test or build script.' + afterApply
+              ? ' `' + lastCheck + '` passed in a private copy.'
+              : ' Not checked: the project has no typecheck, test or build script.'
             : ' The draft compiled successfully. Browser behavior and TypeScript types were not checked.') +
         checklist(),
     }
   }
-  // The latest review as a Markdown list, when it describes the current draft.
+  // The review as a Markdown list. Work done after it is said to be unreviewed, never ticked.
   function checklist() {
-    if (!verdict || reviewed !== draft.version) return ''
+    if (!verdict) return ''
     return (
-      '\n\n**Checked against your request** (from the code; the app was not opened)\n' +
+      '\n\n**Checked against your request** (from the code only)\n' +
       verdict
-        .map((i) => '- ' + (marks[i.status] ?? '•') + ' ' + i.item + (i.note ? ' — ' + i.note : ''))
+        .map((i) => {
+          if (redone.has(i.item) && draft.version !== reviewed)
+            return `- ↻ ${i.item} — worked on after the review, not reviewed again`
+          // Code cannot show that something looks or feels right, so it gets no tick.
+          if (i.status === 'done' && i.visual) return `- ○ ${i.item} — in the code, not tried out`
+          return '- ' + (marks[i.status] ?? '•') + ' ' + i.item + (i.note ? ' — ' + i.note : '')
+        })
         .join('\n')
     )
   }
-  // The reviewer sees the request and the actual changes, never the model's own account of them.
+  // Files the request names one by one that the draft leaves alone, when that is most of them. One or
+  // two may be there for reference.
+  function unchangedFiles(few = false) {
+    if (build) return []
+    // A name with a line number, as in a stack trace, says where something happened.
+    const named = draft.paths.filter((path) => {
+      const name = path
+        .split('/')
+        .at(-1)!
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      return (
+        !lockfile.test(path) && new RegExp(`(?<![\\w.-])${name}(?![\\w-]|\\.\\w|:\\d)`, 'i').test(brief)
+      )
+    })
+    const changed = new Set(draft.changes.flatMap(({ before, after }) => [before?.path, after?.path]))
+    const left = named.filter((path) => !changed.has(path))
+    return left.length >= 2 && (few || left.length > named.length / 2) ? left : []
+  }
+  // Hand out the files that are left, once in a task. False when they are not suited for it.
+  function distribute(left: string[], least = 2) {
+    if (revised || o.plan || left.length < least) return false
+    const fixed = new Set(draft.readOnlyPaths)
+    const fit = left.filter((path) => {
+      const text = draft.sources.find((f) => f.path === path && !f.folder)?.text
+      return (
+        text &&
+        !fixed.has(path) &&
+        /\.(?:[cm]?[jt]sx?|css|html|vue|svelte)$/.test(path) &&
+        text.split('\n').length <= longestRewrite
+      )
+    })
+    if (fit.length < least) return false
+    revised = true
+    revising = fit
+    leftBefore = left.length
+    o.activity(`Still to change: ${fit.join(', ')}. Taking them a group at a time.`)
+    return true
+  }
+  // The next files to revise, as many as fit a reply. A file comes after the ones it uses.
+  function nextRevision() {
+    const waiting = [...revising]
+    const group: string[] = []
+    let room = Math.min(replyTokens * 0.6, 9000) / (overflows + 1)
+    while (waiting.length) {
+      const next = waiting.findIndex(
+        (path) =>
+          !importedFiles(draft.sources, path).some((used) => used !== path && waiting.includes(used)),
+      )
+      const [path] = waiting.splice(Math.max(0, next), 1)
+      room -= estimateTokens(draft.sources.find((f) => f.path === path)?.text ?? '') * 1.3 + 200
+      if (group.length && room < 0) break
+      group.push(path)
+    }
+    return group
+  }
+  function reviseMessage(paths: string[]) {
+    const files = draft.sources
+      .filter((f) => paths.includes(f.path))
+      .map(({ path, text }) => ({ path, text }))
+    const near = new Set([
+      ...revising,
+      ...draft.changes.flatMap((c) => c.after?.path ?? []),
+      ...paths.flatMap((path) => importedFiles(draft.sources, path)),
+      ...draft.sources.flatMap((f) =>
+        importedFiles(draft.sources, f.path).some((path) => paths.includes(path)) ? [f.path] : [],
+      ),
+    ])
+    const outline = draft.sources
+      .filter((f) => near.has(f.path) && !paths.includes(f.path))
+      .flatMap((f) => outlined(f))
+    know({ files, outline })
+    return {
+      files,
+      outline,
+      projectGuidance: o.context.projectGuidance,
+      request: brief,
+      packageNotes: notes(),
+      done: draft.changes.map((c) => (c.after ?? c.before)!.path),
+      later: revising.filter((path) => !paths.includes(path)),
+      currentGroup: paths,
+      missing,
+      correction: groupError ?? replyProblem,
+    }
+  }
+  const changedLines = () =>
+    draft.changes.reduce((n, { before, after }) => {
+      if (lockfile.test((after ?? before)!.path)) return n
+      const { removed, added } = lineChanges(before?.text ?? '', after?.text ?? '')
+      return n + Math.max(removed.length, added.length)
+    }, 0)
+  // The reviewer sees the request and the actual changes, never the model's own account of them. A new
+  // file is sent once, an edited one only as its changed lines, without indentation.
   async function review() {
     reviews++
     o.activity('Reviewing the draft against the request')
-    let room = 100_000
-    const changes = draft.changes.flatMap(({ before, after }): Record<string, unknown>[] => {
+    let room = 44_000
+    // Files the reviewer sees only in part or not at all, so it does not call their content missing.
+    const notShown = new Set<string>()
+    const files = draft.changes.flatMap(({ before, after }) => {
       const file = (after ?? before)!
-      if (file.folder || lockfile.test(file.path) || room <= 0) return []
-      const cut = (text: string, n: number) => {
-        const part = text.slice(0, Math.min(n, room))
-        room -= part.length
-        return part
+      if (file.folder || lockfile.test(file.path)) return []
+      if (room <= 0) {
+        notShown.add(file.path)
+        return []
       }
-      if (!before) return [{ path: file.path, created: cut(after!.text, 20_000) }]
-      if (!after) return [{ path: file.path, deleted: true }]
+      const cut = (lines: string[], n: number, sign = '') => {
+        const whole = lines
+          .filter((l) => l.trim())
+          .map((l) => sign + l.trim())
+          .join('\n')
+        const text = whole.slice(0, Math.min(n, room))
+        if (text.length < whole.length && sign !== '-') notShown.add(file.path)
+        room -= text.length
+        return text
+      }
+      if (!before) return [{ path: file.path, lines: 'new', text: cut(after!.text.split('\n'), 12_000) }]
+      if (!after) return [{ path: file.path, lines: 'deleted', text: '' }]
       const { removed, added } = lineChanges(before.text, after.text)
-      // The full new text shows where changes sit, such as a list under an unchanged heading.
-      return [
-        {
-          path: file.path,
-          removed: cut(removed.map((l) => '-' + l).join('\n'), 3000),
-          added: cut(added.map((l) => '+' + l).join('\n'), 6000),
-          now: cut(after.text, 20_000),
-        },
-      ]
+      const text = cut(removed, 1500, '-') + '\n' + cut(added, 9000, '+')
+      return [{ path: file.path, lines: 'changed', text }]
     })
     try {
       const response = await o.call(
         JSON.stringify({
+          files,
           request: brief,
-          changes,
+          notShown: notShown.size ? [...notShown] : undefined,
           checks: lastCheck ? lastCheck + ' passed' : checked === draft.version ? 'passed' : 'not run',
         }),
-        { final: false, stage: { type: 'review' }, turns: [] },
+        {
+          final: false,
+          stage: { type: 'review' },
+          used: (tokens) => record({ stage: 'review', tokens }),
+        },
       )
       o.guard()
       const parsed = reviewSchema.safeParse(response)
@@ -545,30 +871,32 @@ export async function runAgent(o: Options): Promise<Result> {
         ? 'The same error survived the last fix. Taking a fresh look at it.'
         : 'Going in circles on the same error. Taking a fresh look at it.',
     )
-    if (!o.ask || opinions.length >= 3) return
-    const error = errors
-      .map((e) => (e.path ? `${e.path}${e.line ? ':' + e.line : ''}: ` : '') + e.message)
-      .join('\n')
-      .slice(0, 4000)
-    const sources = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
-    const named = sources.filter((f) => error.includes(f.path)).map((f) => f.path)
-    const involved = new Set([...named, ...named.flatMap((path) => importedFiles(draft.sources, path))])
-    let room = 60_000
-    const files = [...involved].flatMap((path) => {
-      const text = sources.find((f) => f.path === path)?.text.slice(0, Math.min(room, 16_000)) ?? ''
-      room -= text.length
-      return text ? [{ path, text }] : []
-    })
     const hints = errors.flatMap((e) => importHint(e, draft.sources) ?? [])
+    // An opinion costs about as much as a repair. A hint worked out from the project is more reliable.
+    if (!o.ask || asked >= 2 || hints.length) return
+    asked++
+    const error = listErrors(errors, 2000, draft.sources)
+    const sources = draft.sources.filter((f) => !f.folder && !lockfile.test(f.path))
+    // The code around the errors and the outlines of what it imports, as in a repair.
+    const open = errorView(sources, errors, new Set())
+    // Some tools name the file only in their output.
+    if (!open.size) for (const f of sources) if (error.includes(f.path)) open.set(f.path, true)
+    const { files } = viewOf(sources, {
+      open,
+      focus: [],
+      request: '',
+      budget: 3500,
+      only: true,
+    })
     const opinion = await o.ask('unstick', {
       error,
-      hints: hints.length ? hints : undefined,
       files,
       paths: draft.paths.slice(0, 400),
-      failedBefore: failures.filter((text) => !error.includes(text.slice(text.indexOf(': ') + 2))),
+      failedBefore: failures.filter(
+        (text) => !error.includes(text.slice(text.indexOf(': ') + 2).replace(/^TS\d+: /, '')),
+      ),
       tried: [
-        ...notes.slice(-6),
-        ...ran.slice(-8).map((command) => 'Ran ' + command),
+        ...journal.slice(-10),
         ...opinions.map((o) => `Replaced ${o.replace} with ${o.with} in ${o.path}`),
       ].map((text) => text.slice(0, 600)),
     })
@@ -589,7 +917,7 @@ export async function runAgent(o: Options): Promise<Result> {
           survived.slice(0, 3).join('; ') +
           '. '
         : 'You are going in circles. The check still fails and your last steps changed nothing. ') +
-      'What you believed about this error is wrong, so change your approach: stop inspecting, trust the text of the error and any hint in diagnostics, and make a different edit now.' +
+      'What you believed about this error is wrong, so change your approach: stop inspecting, trust the text of the error and any hint, and make a different edit now.' +
       (freshOpinion() ? ' secondOpinion is another look at it. Check it against the error first.' : '')
     )
   }
@@ -626,14 +954,17 @@ export async function runAgent(o: Options): Promise<Result> {
       suggestion,
       stopReason: reason,
       remainingErrors,
-      checkOutput: failure && (failure.path ? failure.path + ': ' : '') + failure.message.slice(-1900),
+      checkOutput: failure && errorText(errors),
       reply:
         'Stopped before finishing: ' +
         reason.replace(/[.\s]+$/, '') +
         '. The unfinished draft changes ' +
         paths.join(', ') +
         (remainingErrors
-          ? ' and does not pass checks yet: ' + remainingErrors + '.'
+          ? ' and does not pass checks yet: ' +
+            remainingErrors +
+            (errors.length > 1 ? ` (and ${errors.length - 1} more)` : '') +
+            '.'
           : current
             ? ' and passes checks, but the task is incomplete.'
             : ' and was not checked.') +
@@ -641,48 +972,367 @@ export async function runAgent(o: Options): Promise<Result> {
         ' Press Continue or say "continue" to pick up from this draft.',
     }
   }
-  // The message that opens the conversation. It stays the same for the rest of the task, so each
-  // later step can reuse the provider's cached copy. The team conversation only grows at its end,
-  // so it comes first and stays cacheable between tasks too.
-  function opening() {
-    const changed = new Set(draft.changes.map((c) => (c.after ?? c.before)!.path))
-    const current = projectFiles.filter((f) => !changed.has(f.path))
-    // Half the space the project files leave goes to the draft, newest changes first, and the rest
-    // to the steps ahead. read_file returns any staged file that does not fit.
-    let room = Math.floor(
-      (o.contextTokens -
-        (o.outputTokens ?? 0) -
-        promptTokens -
-        estimateTokens(JSON.stringify(JSON.stringify(current)))) /
-        2,
+  const inspect = (path: string, lines: Range[] | true) => {
+    const before = opened.get(path)
+    opened.delete(path)
+    const kept =
+      lines === true || before?.lines === true
+        ? true
+        : joined([...(before?.lines ?? []), ...lines], Number.MAX_SAFE_INTEGER)
+    // Newest first, so it is the last to lose its place when there is not enough room.
+    opened = new Map([[path, { lines: kept, at: stepNumber }], ...opened])
+  }
+  // Move the line ranges in view along with an edit, or drop a file from view once it was rewritten:
+  // its outline is enough, and the model just wrote the rest.
+  function follow(path: string, before: string | undefined, after: string | undefined) {
+    const view = opened.get(path)
+    if (after === undefined || before === undefined) return void opened.delete(path)
+    const old = before.split('\n'),
+      now = after.split('\n')
+    const { removed } = lineChanges(before, after)
+    if (removed.length > old.length * 0.5) {
+      rewritten.add(path)
+      return void opened.delete(path)
+    }
+    if (!view) return
+    view.at = stepNumber
+    if (view.lines === true) return
+    let same = 0
+    while (same < old.length && old[same] === now[same]) same++
+    const moved = now.length - old.length
+    view.lines = view.lines.map(([start, end]) => [
+      start > same + 1 ? Math.max(1, start + moved) : start,
+      end > same ? Math.max(1, end + moved) : end,
+    ])
+  }
+  // The project text this step needs. What it shows stays in view for the next few steps.
+  function look(): View {
+    const expired = o.plan ? Infinity : inView
+    for (const [path, view] of opened) if (stepNumber - view.at > expired) opened.delete(path)
+    if (failing())
+      for (const [path, lines] of errorView(
+        draft.sources,
+        errors,
+        new Set(survived.length ? errorPaths() : []),
+      ))
+        inspect(path, lines === true ? true : lines)
+    const view = viewOf(draft.sources, {
+      open: new Map([...opened].map(([path, { lines }]) => [path, lines])),
+      focus: focus.filter((path) => !rewritten.has(path)),
+      // After a review the missing items say which files matter.
+      request: correction ?? o.context.resume?.message ?? brief,
+      budget: fileRoom(o.plan ? readingFiles : stepFiles),
+      most: fileRoom(o.plan ? readingFiles : neededFiles),
+    })
+    for (const { path, lines } of view.files.toReversed()) {
+      if (opened.has(path)) continue
+      const range = /^(\d+)-(\d+)/.exec(lines ?? '')
+      inspect(path, range ? [[Number(range[1]), Number(range[2])]] : true)
+    }
+    know(view)
+    return view
+  }
+  function know(view: View) {
+    shownWhole = new Set(view.files.flatMap((f) => (f.lines ? [] : [f.path])))
+    draft.know(
+      [...shownWhole],
+      [...view.files, ...view.outline].map((f) => f.path),
     )
-    const draftFiles = draft.changes
-      .toReversed()
-      .flatMap(({ after }) => {
-        if (!after || after.folder || lockfile.test(after.path)) return []
-        const size = estimateTokens(JSON.stringify(JSON.stringify(after.text)))
-        if (size > room) return []
-        room -= size
-        return [{ path: after.path, text: after.text }]
-      })
-      .reverse()
+  }
+  // The files to change: those with errors, or the file that lacks what the error asks for.
+  const blamed = (e: Diagnostic) => culprit(e, draft.sources) ?? e.path
+  const errorPaths = () => [...new Set(errors.flatMap((e) => blamed(e) ?? []))]
+  // The first request also carries the logs of the running app. read_logs returns them again.
+  function context() {
+    const { app, resume, suspects, ...rest } = o.context
     return {
+      ...(stepNumber <= 1 ? { app } : {}),
+      ...rest,
+      // Its log is part of this task's own.
+      resume: resume && { ...resume, log: undefined },
+    }
+  }
+  // The whole message for a step: the project text it needs, the request and where the task stands.
+  function stepMessage(callsLeft: number, target: number) {
+    const hints = failing() ? hintsFor(errors) : []
+    const nearly = !o.plan && (o.tokensLeft?.() ?? Infinity) < nearlySpent
+    return {
+      ...look(),
+      paths: draft.paths,
       earlier: o.context.earlier,
       recent: o.context.recent,
-      projectFiles: inContext(current),
-      ...o.context,
-      paths: draft.paths,
-      readOnlyPaths: o.plan ? undefined : draft.readOnlyPaths,
+      ...context(),
+      readOnlyPaths: o.plan || !draft.readOnlyPaths.length ? undefined : draft.readOnlyPaths,
       focus: focus.length ? focus : undefined,
-      // A continued draft, or one whose earlier steps are no longer in the conversation.
-      draftFiles: inContext(draftFiles),
-      soFar: notes.length ? notes.slice(-12) : undefined,
+      log: journal.length ? journal : undefined,
+      staged: o.plan ? undefined : draft.changes.map((c) => (c.after ?? c.before)!.path),
+      results: results.length ? results : undefined,
+      omitted: omitted
+        ? omitted + ' results did not fit in this message. Request fewer files at once.'
+        : undefined,
+      diagnostics: failing() ? listErrors(errors, 6000, draft.sources) : undefined,
+      hints: hints.length ? [...new Set(hints)] : undefined,
+      secondOpinion: freshOpinion(),
+      correction,
+      nextStep:
+        circle() ??
+        (nearly
+          ? 'This task is almost out of tokens. Return finish now with the edits that matter most, and name in message what is left out.'
+          : stalled
+            ? o.plan
+              ? 'You repeated earlier steps. Use what they returned to deliver the plan or ask a necessary question.'
+              : 'You repeated earlier steps. Use what they returned. Submit the actual edits with finish or request only new information.'
+            : idle >= 2 || reread
+              ? 'Every file you asked for is already in this message. ' +
+                (o.plan ? 'Deliver the plan now.' : 'Make the edits now.')
+              : looks >= 3 && !o.plan
+                ? 'Your last ' +
+                  looks +
+                  ' steps only read or searched. If you have what you need, act now: make the edit, answer the question, or return finish if the staged work is complete.'
+                : undefined),
+      packageNotes: o.plan ? undefined : notes(),
+      batchTargetTokens: overflows || largeBuild ? target : undefined,
+      outputCorrection: overflows
+        ? 'Your last response exceeded the output limit and was discarded. None of its tools ran. Send fewer files in this step and the rest in later steps.'
+        : cutShort
+          ? 'Your last response was cut off. Its complete actions ran, as log says, and the one being written was lost. Send that one and the rest now, in smaller steps.'
+          : undefined,
+      replyProblem,
+      callsLeft,
+      toolsLeft: remaining,
     }
+  }
+  // Whether a small request with only the errors and the code around them can fix the draft. Without a
+  // place in the code, or when a file is missing, the model needs the whole picture.
+  function repairable() {
+    if (o.plan || !failing() || repairMissed === draft.version) return false
+    const paths = new Set(draft.paths)
+    const fixed = new Set(draft.readOnlyPaths)
+    return errors.every(
+      (e) =>
+        e.path &&
+        paths.has(e.path) &&
+        !fixed.has(e.path) &&
+        (!/Cannot find module '\.|Could not resolve|Cannot import/.test(e.message) ||
+          !!importHint(e, draft.sources)),
+    )
+  }
+  // Files to write again as a whole. The model is good at writing a file and poor at patching one in many
+  // places, so this is for files with several errors, or whose small repair did not work. Only files this
+  // task wrote qualify: anyone else's code is changed by edits alone.
+  function rewritable() {
+    if (o.plan || !failing()) return []
+    const mine = new Map(
+      draft.changes.flatMap(({ before, after }) =>
+        after && !after.folder && (!before || rewritten.has(after.path))
+          ? [[after.path, after.text] as const]
+          : [],
+      ),
+    )
+    const heavy = errorPaths().filter((path) => {
+      const text = mine.get(path)
+      if (!text || text.split('\n').length > longestRewrite || (rewrites.get(path) ?? 0) >= 2)
+        return false
+      const own = errors.filter((e) => blamed(e) === path)
+      return (
+        own.length >= 4 ||
+        stubborn.has(path) ||
+        (repairMissed === draft.version && own.length > 0) ||
+        (survived.length > 0 && own.some((e) => syntaxError.test(e.message)))
+      )
+    })
+    // A file comes after those it imports, whose declarations may still change.
+    const first = heavy.filter(
+      (path) =>
+        !importedFiles(draft.sources, path).some((used) => used !== path && heavy.includes(used)),
+    )
+    let room = Math.min(replyTokens * 0.7, 8000)
+    return (first.length ? first : heavy).filter((path, i) => {
+      room -= estimateTokens(mine.get(path)!) * 1.2
+      return !i || room > 0
+    })
+  }
+  const hintsFor = (list: Diagnostic[]) => [
+    ...new Set([
+      ...list.flatMap((e) =>
+        [importHint(e, draft.sources) ?? [], missingHint(e, draft.sources) ?? []].flat(),
+      ),
+      ...callHints(list, draft.sources).map((c) => c.hint),
+      ...typeHints(list, draft.sources),
+      ...libraryFacts(list, declared),
+    ]),
+  ]
+  // Look up what the packages really declare for the names in the errors, so the model need not guess.
+  async function lookUp() {
+    const want = wanted(errors, draft.sources)
+    if (!o.runCommand || !want.packages.length || !(want.types.length || want.calls.length)) return
+    try {
+      const { output } = await o.runCommand(draft.sources, lookupCommand(want))
+      declared = readLookup(output)
+    } catch (e) {
+      // It only adds facts. The repair goes on without them.
+      if (!(e instanceof Problem)) logFault(e)
+    }
+    o.guard()
+  }
+  const notes = () => packageNotes(draft.sources.find((f) => f.path === 'package.json')?.text)
+  function rewriteMessage(paths: string[]) {
+    const files = draft.sources
+      .filter((f) => paths.includes(f.path))
+      .map(({ path, text }) => ({ path, text }))
+    const used = new Set(paths.flatMap((path) => importedFiles(draft.sources, path)))
+    const outline = draft.sources
+      .filter((f) => used.has(f.path) && !paths.includes(f.path))
+      .flatMap((f) => outlined(f))
+    know({ files, outline })
+    // Errors in the files that use these say what those expect from them.
+    const callers = errors.filter(
+      (e) =>
+        e.path &&
+        !paths.includes(blamed(e)!) &&
+        importedFiles(draft.sources, e.path).some((path) => paths.includes(path)),
+    )
+    const own = errors.filter((e) => paths.includes(blamed(e)!))
+    const hints = hintsFor(own)
+    return {
+      files,
+      outline,
+      contract: build?.outline?.contract,
+      plan: build?.outline?.files
+        .filter((f) => paths.includes(f.path))
+        .map(({ path, purpose, exports }) => ({ path, purpose, exports })),
+      errors: listErrors(own, 6000, draft.sources),
+      errorsInCallers: callers.length ? listErrors(callers, 2500, draft.sources) : undefined,
+      hints: hints.length ? hints : undefined,
+      packageNotes: notes(),
+      currentGroup: paths,
+      correction: groupError ?? replyProblem,
+    }
+  }
+  // The errors, the code around them and the outlines of the files that code uses. Nothing else.
+  function repairMessage() {
+    const open = errorView(draft.sources, errors, new Set(survived.length ? errorPaths() : []))
+    for (const path of errorPaths()) if (!open.has(path)) open.set(path, true)
+    // A call that does not match its function may be wrong at either end, so show both.
+    for (const { path, line } of callHints(errors, draft.sources))
+      if (open.get(path) !== true)
+        open.set(path, [...((open.get(path) as Range[] | undefined) ?? []), [line - 1, line + 5]])
+    const view = viewOf(draft.sources, {
+      open,
+      focus: [],
+      request: '',
+      budget: fileRoom(repairFiles),
+      only: true,
+    })
+    const { files } = view
+    const shown = new Set(files.map((f) => f.path))
+    const used = new Set([...shown].flatMap((path) => importedFiles(draft.sources, path)))
+    for (const f of draft.sources)
+      if (importedFiles(draft.sources, f.path).some((path) => shown.has(path))) used.add(f.path)
+    const outline = draft.sources
+      .filter((f) => used.has(f.path) && !files.some((s) => s.path === f.path && !s.lines))
+      .flatMap((f) => outlined(f))
+    know({ files, outline: [...view.outline, ...outline] })
+    const visible = errors.filter((e) => shown.has(e.path!))
+    const hints = hintsFor(errors)
+    return {
+      files,
+      outline,
+      errors: listErrors(visible, 6000, draft.sources),
+      later:
+        visible.length < errors.length
+          ? errors.length - visible.length + ' errors in other files come after these.'
+          : undefined,
+      hints: hints.length ? hints : undefined,
+      packageNotes: notes(),
+      failedBefore: survived.length
+        ? {
+            survived: survived.slice(0, 5),
+            tried: journal.filter((l) => l.startsWith('Repair')).slice(-3),
+          }
+        : undefined,
+      secondOpinion: freshOpinion(),
+      correction: groupError ?? replyProblem,
+    }
+  }
+  // Whole files, so that the cause can be followed from one to the next. The likeliest come first.
+  function mendPaths() {
+    const likely =
+      mustEdit && !draft.changes.length
+        ? (o.context.suspects ?? [])
+        : [
+            ...errorPaths(),
+            ...typesIn(errors, draft.sources).map((t) => t.path),
+            ...callHints(errors, draft.sources).map((c) => c.path),
+          ]
+    let room = fileRoom(mendFiles)
+    return [...new Set([...toShow, ...likely])].filter((path) => {
+      const text = draft.sources.find((f) => f.path === path && !f.folder)?.text
+      const cost = text ? estimateTokens(text) : Infinity
+      if (cost > room) return false
+      room -= cost
+      return true
+    })
+  }
+  function mendMessage(paths: string[]) {
+    const files = paths.map((path) => ({
+      path,
+      text: draft.sources.find((f) => f.path === path && !f.folder)!.text,
+    }))
+    const outline = draft.sources
+      .filter((f) => /\.(?:[cm]?[jt]sx?|html)$/.test(f.path) && !f.folder && !paths.includes(f.path))
+      .slice(0, 40)
+      .flatMap((f) => outlined(f))
+    know({ files, outline })
+    const hints = hintsFor(errors)
+    return {
+      files,
+      outline,
+      projectGuidance: o.context.projectGuidance,
+      request: mustEdit ? brief : 'The project does not pass its checks. Small repairs did not help.',
+      facts: mustEdit ? o.context.errors : undefined,
+      errors: errors.length ? listErrors(errors, 6000, draft.sources) : undefined,
+      hints: hints.length ? hints : undefined,
+      packageNotes: notes(),
+      failedBefore: failing() ? journal.filter((l) => l.startsWith('Repair')).slice(-3) : undefined,
+      correction: groupError ?? replyProblem,
+    }
+  }
+  // The page said that the app started twice. That needs no model.
+  function startsTwice() {
+    if (!mustEdit || askedForStart || !/holds \d+ large canvases/.test(o.context.errors ?? '')) return
+    askedForStart = true
+    const start = draft.sources.find((f) => f.path === entry)?.text
+    const text = start && !draft.readOnlyPaths.includes(entry) && withoutStrictMode(start)
+    if (!text) return
+    draft.know([entry])
+    return {
+      cause: `StrictMode in ${entry} started the app twice, and the canvas of the first start covered the second.`,
+      see: [],
+      edits: [{ path: entry, match: '', text }],
+    }
+  }
+  // Ends the task after too many repairs, but only once whole files did not help either.
+  function limitRepairs() {
+    if (attempts < o.repairs && failed <= o.repairs * 4) return
+    ensure(
+      !mended && !o.plan && errors.some((e) => e.path),
+      'Compilation failed after the allowed repairs.',
+    )
+    mended = true
+    mends = 2
+    attempts = o.repairs - 1
+    failed = Math.min(failed, o.repairs * 4 - 2)
+    o.activity('Small repairs did not help. Reading the whole files once.')
+  }
+  function missed(stage: Stage) {
+    repairMissed = draft.version
+    if (stage.type === 'rewrite') for (const path of stage.paths) rewrites.set(path, 2)
   }
   // Ask again after a reply that could not be used, at most twice in a row. Nothing in it ran, so
   // the draft and the results it was answering stay as they were.
   function askAgain(detail: string, callsLeft: number) {
-    record({ note: 'Unusable reply: ' + detail })
+    record({ note: 'Unusable reply: ' + detail, tokens: spent })
     if (unusable >= 2 || callsLeft === 1) return false
     unusable++
     replyProblem = `Your last reply could not be used: ${detail}. Nothing in it ran. Send one valid step now.`
@@ -693,57 +1343,39 @@ export async function runAgent(o: Options): Promise<Result> {
   function askForEdits() {
     askedForEdits = true
     correction =
-      'That step ended the task, but no file has changed: staged is empty, and edits from earlier requests are already part of projectFiles. Return finish with the actual edits now. Use answer only if no edit is needed, and explain why.'
+      'That step ended the task, but no file has changed: staged is empty, and edits from earlier requests are already part of the files. Return finish with the actual edits now. Use answer only if no edit is needed, and explain why.'
     o.activity('No file changed. Asking for a concrete change once.')
   }
-  // Whether the task's steps are too long to send again, on their own or for this model's window
-  // together with the opening message, the next one and the reply.
-  function conversationFull(next: object) {
-    // Measured as the request sends it, with each message escaped inside the body.
-    const size = (value: unknown) => estimateTokens(JSON.stringify(JSON.stringify(value)))
-    const total = turns.reduce(
-      (sum, t) => sum + estimateTokens(JSON.stringify(t.input)) + size(t.step),
-      size(next) + (o.outputTokens ?? 0) + promptTokens,
-    )
-    const steps = turns.reduce((sum, t, i) => sum + (i ? estimateTokens(t.input) : 0) + size(t.step), 0)
-    return steps > maxTurnTokens || total > o.contextTokens
-  }
-  // Each later message answers the last step: what its tools returned and where the task stands.
-  function update(callsLeft: number, target: number, diagnostics?: Diagnostic[]) {
-    return {
-      results: results.length ? results : undefined,
-      omitted: omitted
-        ? omitted + ' results did not fit in this message. Request fewer files at once.'
-        : undefined,
-      correction,
-      nextStep:
-        circle() ??
-        (stalled
-          ? o.plan
-            ? 'You repeated earlier steps. Use what they returned to deliver the plan or ask a necessary question.'
-            : 'You repeated earlier steps. Use what they returned. Submit the actual edits with finish or request only new information.'
-          : idle >= 2
-            ? 'Every file you asked for is already in this conversation. ' +
-              (o.plan ? 'Deliver the plan now.' : 'Make the edits now.')
-            : looks >= 5 && !o.plan
-              ? 'Your last ' +
-                looks +
-                ' steps only read or searched. If you have what you need, act now: make the edit, answer the question, or return finish if the staged work is complete.'
-              : undefined),
-      secondOpinion: freshOpinion(),
-      batchTargetTokens: overflows || largeBuild ? target : undefined,
-      outputCorrection: overflows
-        ? 'Your last response exceeded the output limit and was discarded. None of its tools ran. Send fewer files in this step and the rest in later steps.'
-        : undefined,
-      replyProblem,
-      staged: draft.changes.map((c) => (c.after ?? c.before)!.path),
-      diagnostics: diagnostics?.length ? diagnostics : undefined,
-      callsLeft,
-      toolsLeft: remaining,
+  // What can still be used of a reply that was cut off: whole files of a group or rewrite, whole edits
+  // of a repair, or whole tools of a step.
+  function usable(parts: Record<string, unknown> | undefined, stage?: Stage) {
+    if (!parts || stage?.type === 'outline') return
+    if (stage?.type === 'files' || stage?.type === 'rewrite' || stage?.type === 'revise') {
+      const files = (parts.files ?? {}) as Record<string, unknown>
+      const paths = stage.paths.filter((p) => typeof files[p] === 'string' && files[p].trim())
+      if (!paths.length) return
+      return {
+        paths,
+        response: { files: Object.fromEntries(paths.map((p) => [p, files[p]])) },
+        what: paths.length === 1 ? 'file' : paths.length + ' files',
+      }
     }
+    const list = stage ? parts.edits : parts.tools
+    if (!Array.isArray(list) || !list.length) return
+    const what = (n: number, one: string) => (n === 1 ? one : `${n} ${one}s`)
+    if (stage)
+      return {
+        response:
+          stage.type === 'mend'
+            ? { cause: String(parts.cause ?? ''), see: [], edits: list }
+            : { edits: list },
+        what: what(list.length, 'edit'),
+      }
+    if (!['continue', 'finish'].includes(String(parts.kind))) return
+    return { response: parts, what: what(list.length, 'action') }
   }
-  const brief = o.context.resume?.goal ?? o.context.retry?.editGoal ?? o.context.request
   const largeBuild = !o.plan && appRequest(brief)
+  const replyTokens = o.outputTokens ?? 6000
   // A continued build keeps its staged draft instead of planning file groups again.
   const build =
     largeBuild &&
@@ -755,13 +1387,16 @@ export async function runAgent(o: Options): Promise<Result> {
     o.calls >= 7 &&
     o.tools >= 15 &&
     freshApp(o.base, o.scope)
-      ? new BuildPlan(!!o.resolvePackage)
+      ? new BuildPlan(!!o.resolvePackage, Math.floor(replyTokens * 0.6))
       : undefined
   let groupError: string | undefined
+  // What the last call cost, until it is recorded with its step.
+  let spent: Spent | undefined
   try {
     for (let n = 0; n < o.calls; n++) {
       o.guard()
       const callsLeft = o.calls - n
+      stepNumber = n + 1
       // Plan mode must answer once it starts repeating itself. An edit keeps its tools until the
       // last step, which has to end the task.
       const final = callsLeft === 1 || (o.plan && stalled)
@@ -770,6 +1405,15 @@ export async function runAgent(o: Options): Promise<Result> {
         stuck = 0
       } else if (answered) stuck++
       answered = false
+      // More steps would only cost more. The reply says what was seen and what the cause may be.
+      if (mustEdit && !mends && !draft.changes.length)
+        return {
+          kind: 'blocked',
+          stopReason: 'Rally did not find a fix for what it saw in the running app.',
+          reply:
+            '**No files changed.** Rally did not find a fix for what it saw in the running app.' +
+            (guess ? ' Its best guess: ' + guess.slice(0, 400) : ''),
+        }
       if (failing() && !o.plan) {
         if (stuck >= stuckSteps)
           return await proposal('Rally kept looking at the same error without changing the draft.')
@@ -778,79 +1422,98 @@ export async function runAgent(o: Options): Promise<Result> {
       }
       const target = Math.max(
         1,
-        Math.floor((o.outputTokens ?? 6000) * ([0.5, 0.28, 0.14][overflows] ?? 0.14)),
+        Math.floor(replyTokens * ([build?.stage ? 0.7 : 0.5, 0.28, 0.14][overflows] ?? 0.14)),
       )
-      const diagnostics =
-        checked === draft.version
-          ? errors.map((found) => {
-              const hint = importHint(found, draft.sources)
-              const error = hint ? { ...found, hint } : found
-              if (!error.path || !error.line) return error
-              const file = draft.sources.find((f) => f.path === error.path)
-              const line = file?.text.split('\n')[error.line - 1]
-              if (!line) return error
-              const start = Math.max(0, (error.column ?? 1) - 220)
-              return { ...error, sourceLine: line.slice(start, start + 520) }
-            })
-          : undefined
-      // Reserve remaining tokens for small literal fixes instead of resending
-      // the entire brief and every staged file after a grouped build.
-      const repairPaths = errors.flatMap((e) => (e.path ? [e.path] : []))
-      const stage: Stage | undefined =
+      // Planned files and repairs are small calls of their own. They never carry the conversation.
+      let stage: Stage | undefined =
         build?.stage ??
-        (build && diagnostics?.length && repairPaths.length === errors.length
-          ? { type: 'repair', paths: repairPaths }
-          : undefined)
+        (final
+          ? undefined
+          : mends && (failing() || (mustEdit && !draft.changes.length))
+            ? { type: 'mend', paths: mendPaths() }
+            : revising.length
+              ? { type: 'revise', paths: nextRevision() }
+              : rewritable().length
+                ? { type: 'rewrite', paths: rewritable() }
+                : repairable()
+                  ? { type: 'repair', paths: errorPaths().slice(0, 40) }
+                  : undefined)
+      const fixing = stage?.type === 'repair' || stage?.type === 'rewrite'
       if (stage)
         o.activity(
           stage.type === 'repair'
-            ? 'Repairing compiler errors'
-            : stage.type === 'outline'
-              ? 'Planning file groups'
-              : 'Building group ' +
-                (build!.index + 1) +
-                ' of ' +
-                build!.outline!.groups.length +
-                ' · ' +
-                stage.paths.join(', '),
+            ? `Repairing ${errors.length} ${errors.length === 1 ? 'error' : 'errors'}`
+            : stage.type === 'mend'
+              ? 'Looking for the cause in ' + (stage.paths.join(', ') || 'the project')
+              : stage.type === 'rewrite'
+                ? `Rewriting ${stage.paths.join(', ')} · ${errors.length} ${errors.length === 1 ? 'error' : 'errors'} left`
+                : stage.type === 'revise'
+                  ? `Changing ${stage.paths.join(', ')}`
+                  : stage.type === 'outline'
+                    ? 'Planning file groups'
+                    : 'Building group ' +
+                      (build!.index + 1) +
+                      ' of ' +
+                      build!.outline!.groups.length +
+                      ' · ' +
+                      stage.paths.join(', '),
         )
-      // Stages change files outside the conversation, so the next step opens a new one.
-      if (stage) turns = []
-      else if (turns.length && conversationFull(update(callsLeft, target, diagnostics))) {
-        turns = []
-        o.activity('Condensing the earlier steps of this task')
-      }
+      if (stage?.type === 'files') draft.know(stage.paths)
       const input = JSON.stringify(
         stage?.type === 'repair'
-          ? {
-              paths: draft.paths,
-              diagnostics,
-              secondOpinion: freshOpinion(),
-              correction: groupError ?? replyProblem,
-            }
-          : stage
-            ? {
-                request: brief,
-                projectGuidance: o.context.projectGuidance,
-                ...(stage.type === 'outline'
+          ? repairMessage()
+          : stage?.type === 'mend'
+            ? mendMessage(stage.paths)
+            : stage?.type === 'rewrite'
+              ? rewriteMessage(stage.paths)
+              : stage?.type === 'revise'
+                ? reviseMessage(stage.paths)
+                : stage
                   ? {
-                      projectFiles: inContext(projectFiles),
-                      modules: build!.modules,
+                      ...(stage.type === 'files'
+                        ? { ...build!.context(draft.sources), packageNotes: notes() }
+                        : {}),
+                      projectGuidance: o.context.projectGuidance,
+                      request: brief,
+                      batchTargetTokens: stage.type === 'files' ? target : undefined,
+                      correction: groupError ?? replyProblem,
                     }
-                  : build!.context(draft.sources)),
-                batchTargetTokens: target,
-                correction: groupError ?? replyProblem,
-                callsLeft,
-              }
-            : { ...(turns.length ? {} : opening()), ...update(callsLeft, target, diagnostics) },
+                  : stepMessage(callsLeft, target),
       )
+      spent = undefined
       let response: unknown
       try {
-        response = await o.call(input, { final, stage, turns })
+        response =
+          startsTwice() ??
+          (await o.call(input, {
+            final,
+            stage,
+            // It asked again for files that it was already shown, or has only looked for a long time.
+            act: !o.plan && (reread || stalled || looks >= 5),
+            used: (tokens) => (spent = tokens),
+          }))
         overflows = 0
+        cutShort = false
       } catch (error) {
-        if (error instanceof OutputLimit && !o.plan) {
+        const kept =
+          (error instanceof OutputLimit || error instanceof BadReply) && !o.plan
+            ? usable(error.kept, stage)
+            : undefined
+        if (kept) {
           o.guard()
+          overflows = 0
+          response = kept.response
+          if (stage?.type === 'files') build!.split(kept.paths)
+          if (stage && kept.paths) stage = { type: stage.type, paths: kept.paths } as Stage
+          cutShort = !stage && (response as { kind?: string }).kind === 'continue'
+          o.activity('The reply was cut off. Keeping the ' + kept.what + ' it finished.')
+        } else if (error instanceof OutputLimit && !o.plan) {
+          o.guard()
+          record({ stage: stage?.type, note: 'Reply cut off at the output limit', tokens: spent })
+          if (stage?.type === 'files' && callsLeft > 1 && build!.split()) {
+            o.activity('Model output limit reached. Splitting this file group in two.')
+            continue
+          }
           if (overflows < 2 && callsLeft > 1 && remaining > 0) {
             overflows++
             groupError = 'The output was cut off. Write significantly shorter code for this group.'
@@ -865,48 +1528,113 @@ export async function runAgent(o: Options): Promise<Result> {
           if (draft.changes.length) return await proposal(error.message)
         }
         if (error instanceof BudgetLimit && draft.changes.length) return await proposal(error.message)
-        throw error
+        if (!kept) throw error
       }
       o.guard()
-      if (stage && build) {
+      if (stage) {
         try {
-          if (stage.type === 'outline') {
-            for (const name of build.acceptPlan(response))
+          if (stage.type === 'outline' && build) {
+            const names = build.acceptPlan(response)
+            record({ stage: 'outline', tokens: spent })
+            for (const name of names)
               try {
-                const result = draft.addPackage(name, await resolvePackage(name))
+                const result = await addPackage(name)
                 build.packages.push(result.dependency)
                 o.activity('Added package ' + result.dependency)
               } catch (e) {
                 if (!(e instanceof Problem)) throw e
                 o.activity('Skipped package ' + name + ' · ' + e.message)
               }
+            // Nobody but the server changes the entry of a planned app.
+            const start = draft.sources.find((f) => f.path === entry)?.text
+            const single = start && withoutStrictMode(start)
+            if (single && build.packages.some((name) => drawsItself.test(name))) {
+              draft.amend(entry, single)
+              o.activity('Removed StrictMode from ' + entry + ', so the scene starts once')
+            }
+            const { files, groups } = build.outline!
             o.activity(
-              'Plan · ' +
-                build
-                  .outline!.groups.map((g) => g.goal)
-                  .join(' → ')
-                  .slice(0, 650),
+              `Plan · ${files.length} files in ${groups.length} ${groups.length === 1 ? 'group' : 'groups'} · ` +
+                files
+                  .map((f) => f.path.replace('src/', ''))
+                  .join(', ')
+                  .slice(0, 500),
+            )
+            jot(
+              'Planned ' +
+                files.map((f) => f.path).join(', ') +
+                (build.packages.length ? ' with ' + build.packages.join(', ') : ''),
             )
             groupError = undefined
             unusable = 0
             replyProblem = undefined
             continue
           }
+          if (stage.type === 'mend') {
+            mends--
+            const { cause, see, edits } = mendParts(response)
+            if (cause.trim()) o.activity('Cause · ' + cause.trim().slice(0, 300))
+            unusable = 0
+            replyProblem = undefined
+            if (!edits.length) {
+              record({ stage: 'mend', tokens: spent, note: cause.slice(0, 600) })
+              const known = stage.paths
+              toShow = see
+                .filter((path) => draft.paths.includes(path) && !known.includes(path))
+                .slice(0, 4)
+              groupError = toShow.length
+                ? undefined
+                : 'Your last reply named a cause but held no edits. Return the edits that fix it: ' +
+                  cause.slice(0, 300)
+              guess = cause.trim() || guess
+              continue
+            }
+            guess = cause.trim() || guess
+            if (mustEdit) finishNote = guess.slice(0, 600)
+            groupError = undefined
+          }
           const tools =
             stage.type === 'repair'
-              ? repairTools(response, stage.paths)
-              : build.tools(response, draft.sources)
+              ? repairTools(response)
+              : stage.type === 'mend'
+                ? repairTools({ edits: mendParts(response).edits })
+                : stage.type === 'rewrite'
+                  ? rewriteTools(response, stage.paths)
+                  : stage.type === 'revise'
+                    ? reviseTools(response, stage.paths, draft.sources)
+                    : build!.tools(response, draft.sources)
           response = {
             kind:
-              stage.type === 'repair' || build.index + 1 === build.outline!.groups.length
-                ? 'finish'
-                : 'continue',
+              // A repair ends the task only when the model had already called the draft complete.
+              fixing || stage.type === 'mend'
+                ? claimed || mustEdit
+                  ? 'finish'
+                  : 'continue'
+                : stage.type === 'revise'
+                  ? revising.every((path) => stage!.type === 'revise' && stage!.paths.includes(path))
+                    ? 'finish'
+                    : 'continue'
+                  : build!.index + 1 === build!.outline!.groups.length
+                    ? 'finish'
+                    : 'continue',
             tools,
             message: '',
             suggestion: '',
           }
         } catch (e) {
           if (!(e instanceof Problem)) throw e
+          record({ stage: stage.type, note: 'Unusable: ' + e.message, tokens: spent })
+          // A repair that cannot be used gives way to a rewrite, or to a normal step with every tool.
+          if (fixing) {
+            missed(stage)
+            o.activity('The repair could not be used. Trying another way.')
+            continue
+          }
+          if (stage.type === 'revise') {
+            if (++revisionMisses >= 2) revising = []
+            groupError = e.message
+            continue
+          }
           if (groupError || callsLeft === 1) {
             if (draft.changes.length) return await proposal(e.message)
             throw e
@@ -921,6 +1649,8 @@ export async function runAgent(o: Options): Promise<Result> {
       const parsed = schema.safeParse(
         working ? { message: '', suggestion: '', ...(response as object) } : response,
       )
+      // What the model says is left to do. Undefined when it did not say.
+      const next = (response as { next?: unknown } | null)?.next
       if (
         o.plan &&
         final &&
@@ -945,7 +1675,6 @@ export async function runAgent(o: Options): Promise<Result> {
       unusable = 0
       answered = true
       replyProblem = undefined
-      if (!stage) turns = [...turns, { input, step: response as object }]
       results = []
       omitted = 0
       correction = undefined
@@ -953,6 +1682,8 @@ export async function runAgent(o: Options): Promise<Result> {
       let { kind, tools, message } = parsed.data
       record(
         (step = {
+          stage: stage?.type,
+          tokens: spent,
           note: message.trim().slice(0, 600) || undefined,
           tools: tools.map(
             (t) =>
@@ -968,7 +1699,7 @@ export async function runAgent(o: Options): Promise<Result> {
         if (!recoveredRead && draft.paths.length && n + 1 < o.calls && remaining > 0) {
           recoveredRead = true
           correction =
-            'You can read project files yourself. The files you asked for are in results or projectFiles. Ask the user only for decisions.'
+            'You can read project files yourself. The files you asked for are in this message. Ask the user only for decisions.'
           tools = readsForQuestion(message, draft.paths).slice(0, remaining)
           kind = 'continue'
           message = ''
@@ -993,6 +1724,24 @@ export async function runAgent(o: Options): Promise<Result> {
         kind = 'finish'
         if (message.trim() && !brokenReply(message)) finishNote = message.trim().slice(0, 600)
       }
+      // A long request says what it wants. The details it leaves open are Rally's to settle, so a question
+      // must be asked twice to reach the team.
+      if (
+        kind === 'ask' &&
+        !o.plan &&
+        !tools.length &&
+        !settled &&
+        brief.length >= longRequest &&
+        callsLeft > 1 &&
+        remaining
+      ) {
+        settled = true
+        if (!distribute(unchangedFiles(true), 3))
+          correction =
+            'The request is detailed, so do not ask about it. Where it leaves something open, keep what the project does now or choose what fits best, and say in message what you chose. Start with the edits now. Ask again only for something that you cannot do without the team, such as a secret or an account.'
+        o.activity('Settling the details itself instead of asking')
+        continue
+      }
       // A question that asks nothing and announces edits is a step without its tools.
       if (
         kind === 'ask' &&
@@ -1014,7 +1763,7 @@ export async function runAgent(o: Options): Promise<Result> {
                 ?.outcome === 'unfinished'))
         o.guard()
         if (unfinished) {
-          askForEdits()
+          if (!distribute(unchangedFiles(true), 3)) askForEdits()
           continue
         }
       }
@@ -1038,11 +1787,10 @@ export async function runAgent(o: Options): Promise<Result> {
         progressNote = message.trim().slice(0, 600)
         o.activity((plan ? 'Progress · ' : 'Plan · ') + progressNote)
         if (!plan) plan = progressNote
-        notes.push(progressNote)
       }
       // Some models announce the plan in a separate turn. Keep the current
       // draft and observations, and allow one correction within the normal limits.
-      if (kind === 'continue' && !tools.length) {
+      if (kind === 'continue' && !tools.length && !stage) {
         if (callsLeft === 1) return await proposal('Agent call limit reached.')
         // A second empty step: check the draft instead of stopping blind, so it is offered as a
         // partial draft when it passes, or stopped with its real errors when it fails.
@@ -1052,6 +1800,10 @@ export async function runAgent(o: Options): Promise<Result> {
         }
         ensure(remaining > 0, 'Tool limit reached.')
         retried = true
+        jot(
+          'sent no tools, so nothing changed' +
+            (message.trim() ? '. Its plan: ' + message.trim().slice(0, 160) : ''),
+        )
         correction = o.plan
           ? 'The last continue step contained no tools. Request a read or search if needed, or return the completed plan, answer or question now.'
           : 'The last continue step contained no tools, so nothing happened. Send the next tool batch now, using finish for final edits. Do not repeat the plan or announce future work.'
@@ -1064,53 +1816,57 @@ export async function runAgent(o: Options): Promise<Result> {
       // A bad lookup does not invalidate other observations. Any batch that
       // can change the draft still rolls back in full if an operation fails.
       const inspection = tools.every((t) => readTools.has(t.tool))
+      const seenWhole = new Set(shownWhole)
       if (tools.length > remaining) return await proposal('Tool limit reached.')
       const checkpoint = draft.fork()
       const progress = new Set<string>()
-      let failed = false
+      let discarded = false
       let failureKey: string | undefined
       // Whether this step did more than re-read files, searches or diffs already in context.
       let fresh = false
       // Set when an edit in this batch was skipped; a finish then waits for the resent edit.
       let skippedEdit = false
+      // What this step did, for the log.
+      let did: string[] = []
+      let wrote = false
       for (const t of tools) {
         o.guard()
         remaining--
-        const current = t.tool === 'read_file' ? draft.sources.find((f) => f.path === t.path) : undefined
-        const projectInContext =
-          current && projectFiles.some((f) => f.path === current.path && f.text === current.text)
-        if (!projectInContext && !['search_files', 'list_files', 'get_diff'].includes(t.tool))
-          fresh = true
+        const inContext = t.tool === 'read_file' && shownWhole.has(t.path)
+        if (!inContext && !['search_files', 'list_files', 'get_diff'].includes(t.tool)) fresh = true
         if ('path' in t && !readTools.has(t.tool)) attempted = true
         const key = JSON.stringify([draft.version, t])
         progress.add(key)
         if (t.tool === 'compile') {
-          await compile()
+          await compile(false)
+          did.push('ran the checks')
           // The diagnostics field already carries errors for the checked draft.
           remember({ tool: t.tool, success: errors.length === 0 })
           continue
         }
-        if (t.tool === 'read_file') {
-          // A whole unchanged file already in projectFiles is not sent again. A line range is: some
-          // models read ranges before editing and loop when they only get a note.
-          if (projectInContext && t.start <= 1 && !t.end) {
-            remember({
-              tool: t.tool,
-              path: t.path,
-              result: { unchanged: true, note: 'The full text is in projectFiles.' },
-            })
-            o.activity('Reused ' + t.path)
-            continue
-          }
+        // A file that this message showed whole stays in view, so the next one shows it again.
+        if (inContext) {
+          inspect(t.path, true)
+          remember({
+            tool: t.tool,
+            path: t.path,
+            result: { unchanged: true, note: 'Its whole current text is already in this message.' },
+          })
+          o.activity('Reused ' + t.path)
+          did.push(`asked for ${t.path}, which was already shown`)
+          continue
         }
         try {
-          const existed = 'path' in t && draft.sources.some((f) => f.path === t.path && !f.folder)
+          const before =
+            'path' in t ? draft.sources.find((f) => f.path === t.path && !f.folder)?.text : undefined
+          const existed = before !== undefined
           let result: unknown
           let skipped = false
           if (t.tool === 'add_package') {
             try {
-              const dependency = draft.addPackage(t.name, await resolvePackage(t.name))
+              const dependency = await addPackage(t.name)
               result = dependency
+              did.push('added package ' + dependency.dependency)
               if (dependency.unchanged) {
                 skipped = true
                 o.activity('Package already up to date · ' + t.name)
@@ -1130,13 +1886,46 @@ export async function runAgent(o: Options): Promise<Result> {
             }
             o.activity('Inspected draft changes')
           } else if (t.tool === 'run_command') {
-            result = await command(t.command)
+            const ran = await command(t.command)
+            result = ran
+            did.push(
+              ran.note
+                ? commandLabel(t.command) + ': ' + ran.note
+                : `ran ${commandLabel(t.command)}, exit ${ran.timedOut ? 'after a timeout' : ran.exitCode}` +
+                    (ran.changed?.length ? ', changed ' + ran.changed.slice(0, 5).join(', ') : ''),
+            )
+          } else if (t.tool === 'read_file') {
+            // The next message shows the lines from the draft itself, so they are always current and are
+            // sent once. A short file is shown whole, and a range gets some lines around it.
+            const { start, totalLines } = draft.run(t) as { start: number; totalLines: number }
+            const end = Math.min(t.end || totalLines, totalLines)
+            const all = (start <= 1 && end >= totalLines) || totalLines <= 150
+            inspect(t.path, all ? true : [[Math.max(1, start - 8), Math.min(totalLines, end + 8)]])
+            result = { shown: all ? 'the whole file' : `lines ${start}-${end} of ${totalLines}` }
+            did.push(`opened ${t.path}` + (all ? '' : ` ${start}-${end}`))
           } else if (t.tool === 'read_logs') {
             ensure(o.readLogs, 'This instant project has no running app. Use the errors field instead.')
             result = await o.readLogs()
           } else result = draft.run(t)
           // Writing the text a file already has is not an edit. Say so to the team and the model.
           const unchanged = 'path' in t && !!(result as { unchanged?: boolean })?.unchanged
+          if ('path' in t && t.tool !== 'read_file' && !unchanged) {
+            wrote = true
+            const after = draft.sources.find((f) => f.path === t.path && !f.folder)?.text
+            follow(t.path, before, after)
+            const lines = lineChanges(before ?? '', after ?? '')
+            did.push(
+              after === undefined
+                ? 'deleted ' + t.path
+                : before === undefined
+                  ? `created ${t.path} (${after.split('\n').length} lines)`
+                  : `edited ${t.path} (+${lines.added.length} -${lines.removed.length})`,
+            )
+          } else if (t.tool === 'search_files')
+            did.push(`searched ${JSON.stringify(t.query)}, ${(result as unknown[]).length} matches`)
+          else if (t.tool === 'read_logs') did.push('read the app logs')
+          else if (t.tool === 'get_diff') did.push('looked at the staged changes')
+          else if (unchanged && 'path' in t) did.push(`sent ${t.path} without any change`)
           const label: Record<Tool['tool'], string> = {
             list_files: 'Listed project files',
             search_files: 'Searched project files',
@@ -1183,24 +1972,26 @@ export async function runAgent(o: Options): Promise<Result> {
             })
             continue
           }
-          // An edit whose text is not in the file changes nothing, so the rest of the batch stays.
-          // Only that edit is resent, and a finish waits for it.
-          if (t.tool === 'edit_file' && e.message.startsWith('Match missing')) {
+          // An operation that could not be done on its own changes nothing, so the rest of the batch
+          // stays. Only that one is sent again, with the file in view, and a finish waits for it.
+          if (e instanceof Skipped && 'path' in t) {
             o.activity('Skipped ' + label + ' · ' + e.message)
             remember({
               tool: t.tool,
               path: t.path,
               error: e.message,
               retry:
-                'Only this edit was skipped; the rest of the batch was kept. Resend just this edit, matching the current text of the file exactly. read_file returns it.',
+                'Only this operation was skipped; the rest of the batch was kept. The file is in this message. Send just this change again, matching its current text exactly.',
             })
+            did.push(`could not change ${t.path}: ${e.message}`)
+            inspect(t.path, true)
             skippedEdit = true
             continue
           }
           failureKey = key
           draft = checkpoint
           results = []
-          if (stage?.type !== 'repair') {
+          if (!fixing && checked !== draft.version) {
             checked = -1
             errors = []
           } else groupError = e.message
@@ -1211,21 +2002,92 @@ export async function runAgent(o: Options): Promise<Result> {
             path: 'path' in t ? t.path : undefined,
             retry: 'The whole batch was discarded. Correct the error and resubmit all its operations.',
           })
-          failed = true
+          did = ['nothing was changed, because ' + label + ' failed: ' + e.message]
+          discarded = true
           break
         }
       }
+      const noted = message.trim() && !brokenReply(message) ? ' — ' + message.trim().slice(0, 160) : ''
+      // A note may claim edits that were never sent, and later steps believe the log.
+      if (did.length)
+        jot(
+          (stage?.type === 'repair' ? 'Repair: ' : stage?.type === 'rewrite' ? 'Rewrite: ' : '') +
+            did.join('; ') +
+            (noted && !wrote ? ' (no file changed)' : '') +
+            noted,
+        )
+      else if (kind === 'finish' && !draft.changes.length)
+        jot('returned finish without any edit, so nothing changed')
       if (kind === 'finish' && skippedEdit) kind = 'continue'
+      // It asked to see more files, so it is not done with them.
+      if (kind === 'finish' && !stage && inspection && fresh && callsLeft > 1 && remaining)
+        kind = 'continue'
+      // The edits are in and the model says nothing is left. Check them now instead of paying for a
+      // step that only says it is finished.
+      if (
+        kind === 'continue' &&
+        wrote &&
+        !stage &&
+        !discarded &&
+        !skippedEdit &&
+        next === '' &&
+        !promisesMore(message)
+      ) {
+        kind = 'finish'
+        if (noted) finishNote = message.trim().slice(0, 600)
+      }
+      if (stage?.type === 'mend' && (discarded || !wrote))
+        groupError =
+          'Those edits changed nothing: ' + String(results.at(-1)?.error ?? 'the text stayed the same.')
+      if (stage?.type === 'repair' || stage?.type === 'rewrite' || stage?.type === 'mend') {
+        if (discarded || !wrote) {
+          if (stage.type !== 'mend') missed(stage)
+        } else {
+          if (stage.type === 'mend') mends = 0
+          if (stage.type === 'rewrite')
+            for (const path of stage.paths) {
+              rewrites.set(path, (rewrites.get(path) ?? 0) + 1)
+              stubborn.delete(path)
+            }
+          // A first fix of the running app starts from code that passes its checks, so any slip in it looks
+          // worse than no fix. Its errors are repaired instead.
+          undo =
+            stage.type === 'mend' && !errors.length
+              ? undefined
+              : {
+                  draft: checkpoint,
+                  errors: [...errors],
+                  rewrote: stage.type === 'rewrite' ? stage.paths : undefined,
+                }
+          // Checking is cheap, so find out at once whether the repair worked.
+          if (kind === 'continue' || skippedEdit) await compile()
+        }
+      }
+      reread = tools.length > 0 && tools.every((t) => t.tool === 'read_file' && seenWhole.has(t.path))
       if (fresh) idle = 0
       else if (tools.length) idle++
       looks = inspection ? looks + 1 : 0
+      if (stage?.type === 'revise') {
+        const done = stage.paths
+        if (!discarded) {
+          revising = revising.filter((path) => !done.includes(path))
+          groupError = undefined
+        } else {
+          groupError = String(results.at(-1)?.error)
+          if (++revisionMisses >= 2) revising = []
+        }
+      }
       if (build && stage?.type === 'files') {
-        if (!failed) {
+        if (!discarded) {
           build.index++
           groupError = undefined
         } else groupError = String(results.at(-1)?.error)
       }
-      if (kind !== 'finish' || failed) {
+      if (kind !== 'finish' || discarded) {
+        if (stage) continue
+        // It changed some of the files the request names and has more to do, or only looks at them.
+        if ((wrote || looks >= 2) && !discarded && distribute(unchangedFiles(true), wrote ? 2 : 3))
+          continue
         // A rolled-back batch contributes only its error, never discarded reads.
         const retained = failureKey ? [failureKey] : [...progress]
         const repeated = draft.version === checkpoint.version && retained.every((key) => seen.has(key))
@@ -1242,11 +2104,12 @@ export async function runAgent(o: Options): Promise<Result> {
         if (remaining === 0) return await proposal('Tool limit reached.')
         continue
       }
+      claimed = true
       // A finish that changed nothing is not done, whatever its message says. Ask once for the edits,
       // then report plainly that no file changed.
       if (!draft.changes.length) {
         if (!askedForEdits && callsLeft > 1 && remaining) {
-          askForEdits()
+          if (!distribute(unchangedFiles(true), 3)) askForEdits()
           continue
         }
         const commandsRun = ran.length
@@ -1285,6 +2148,19 @@ export async function runAgent(o: Options): Promise<Result> {
         o.activity('The model said work remains. Asking it to finish the request.')
         continue
       }
+      // The files changed say more than the message about them. Ask for the rest as long as that helps.
+      const left = unchangedFiles()
+      if (callsLeft > 1 && remaining && distribute(left)) continue
+      if (left.length && left.length < leftBefore && callsLeft > 1 && remaining) {
+        leftBefore = left.length
+        correction =
+          'The request names these files, but your work so far does not change them, whatever your message says: ' +
+          left.join(', ') +
+          '. Only the files in staged have changed. Make their edits now. If one needs no change, say so in message and finish.'
+        for (const path of left.slice(0, 6).toReversed()) inspect(path, true)
+        o.activity(`Not changed yet: ${left.join(', ')}. Asking Rally to finish them.`)
+        continue
+      }
       await compile()
       if (errors.length) continue
       if (o.verify !== false) passed = draft.fork()
@@ -1296,7 +2172,8 @@ export async function runAgent(o: Options): Promise<Result> {
       const loose = o.verify === false ? [] : unconnected(draft.sources, created)
       if (
         loose.length &&
-        loose.length === created.length &&
+        // Every file of a build was planned for a purpose.
+        (build || loose.length === created.length) &&
         !askedToConnect &&
         callsLeft > 1 &&
         remaining
@@ -1308,30 +2185,68 @@ export async function runAgent(o: Options): Promise<Result> {
           ': ' +
           loose.join(', ') +
           '. Import and render them where they belong, usually from src/App.tsx, then finish. If the request only asked for the files, finish again without tools.'
+        if (build) {
+          revising = [app]
+          missing = correction
+        }
         o.activity('The page does not use the new files yet. Asking Rally to connect them.')
         continue
       }
-      // Check the passing draft against the request. Items it does not implement go back to the
-      // model once, and the final verdict replaces the model's own account in the reply.
-      if (o.review && reviews < 2 && reviewed !== draft.version && callsLeft > 1) {
-        const items = await review()
-        if (items) {
-          verdict = items
+      const blank = o.verify === false || askedForCanvas ? undefined : blankCanvas(draft.sources)
+      if (blank && callsLeft > 1 && remaining && draft.paths.includes(blank.path)) {
+        askedForCanvas = true
+        correction = `The screen would stay empty: ${blank.path} ${blank.problem}`
+        inspect(blank.path, true)
+        if (build) {
+          revising = [blank.path]
+          missing = correction
+        }
+        o.activity('The scene would not show. Asking Rally to draw it.')
+        continue
+      }
+      // Check a larger draft against the request, once. Items it does not implement go back to the model,
+      // and the verdict replaces the model's own account in the reply.
+      if (
+        o.review &&
+        // Looking at the app again says more about this repair than its code.
+        !mustEdit &&
+        !reviews &&
+        callsLeft > 1 &&
+        (build || changedLines() >= smallEdit || brief.length >= longRequest)
+      ) {
+        verdict = await review()
+        const gaps = verdict?.filter((i) => i.status === 'missing' || i.status === 'partly') ?? []
+        if (gaps.length && callsLeft > 2 && remaining) {
+          redone = new Set(gaps.map((g) => g.item))
           reviewed = draft.version
-          const gaps = items.filter((i) => i.status === 'missing' || i.status === 'partly')
-          if (gaps.length && reviews < 2 && callsLeft > 2 && remaining) {
-            correction =
-              'A review of your draft against the request found these items not done: ' +
-              gaps.map((g) => g.item + (g.note ? ' (' + g.note + ')' : '')).join('; ') +
-              '. Implement them now. If one cannot be done here, say why in message and finish.'
-            o.activity(
-              'Review against the request · ' +
-                gaps.length +
-                (gaps.length === 1 ? ' item' : ' items') +
-                ' not done yet. Asking Rally to finish them.',
-            )
-            continue
+          correction =
+            'A review of your draft against the request found these items not done: ' +
+            gaps.map((g) => g.item + (g.note ? ' (' + g.note + ')' : '')).join('; ') +
+            '. Implement them now with small edits. If one is already done or cannot be done here, say so in message and finish.'
+          opened.clear()
+          // The files it names are the ones to change, so asking for them would only cost a step.
+          const about = gaps.map((g) => g.item + ' ' + g.note).join('\n')
+          const affected = focusPaths({ request: about }, draft.paths).slice(0, 4)
+          for (const path of affected.toReversed()) inspect(path, true)
+          // Files this task wrote are written again with what is missing. Others are changed by edits.
+          const wrote = draft.changes.flatMap((c) =>
+            c.after &&
+            (!c.before || rewritten.has(c.after.path)) &&
+            c.after.text.split('\n').length <= longestRewrite
+              ? [c.after.path]
+              : [],
+          )
+          if (affected.length && affected.every((path) => wrote.includes(path))) {
+            revising = affected
+            missing = correction
           }
+          o.activity(
+            'Review against the request · ' +
+              gaps.length +
+              (gaps.length === 1 ? ' item' : ' items') +
+              ' not done yet. Asking Rally to finish them.',
+          )
+          continue
         }
       }
       return await proposal()

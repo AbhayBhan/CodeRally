@@ -2,7 +2,7 @@ import { createParser } from 'eventsource-parser'
 import { z } from 'zod'
 import { ensure, Problem } from '@rally/shared'
 import { stepSchema } from './tools.ts'
-import { BadReply, type Turn } from './budget.ts'
+import { BadReply } from './budget.ts'
 import { stageSchema, type CallStage } from './build-plan.ts'
 import type { HelperStage } from './helper.ts'
 
@@ -13,17 +13,20 @@ export type StepOptions = {
   // The task's last step: it must end the task, so it cannot continue or read.
   final?: boolean
   retryEdit?: boolean
+  // The model has seen what it asked for. The step has to change something or end the task.
+  act?: boolean
   stage?: CallStage | HelperStage
   effort?: 'low' | 'medium'
-  turns?: Turn[]
+  // Pictures that go with the input, as data addresses. Only the vision model accepts them.
+  images?: string[]
 }
 export type StepInput = {
   model: string
   instructions: string
   input: string
+  images?: string[]
   maxTokens: number
   schema: Record<string, unknown>
-  turns: Turn[]
   effort?: 'low' | 'medium'
 }
 export type Usage = { total: number; input?: number; cached?: number }
@@ -39,14 +42,15 @@ export const stepTool = 'rally_step'
 // For models that can answer in plain text even when they are given the tool.
 export const callTool = `\nReturn your step by calling ${stepTool} exactly once. Never answer in plain text.`
 
-export function schemaFor({ plan = false, final, retryEdit, stage }: StepOptions) {
+export function schemaFor({ plan = false, final, retryEdit, act, stage }: StepOptions) {
   const { $schema, ...schema } = z.toJSONSchema(
-    stage ? stageSchema(stage) : stepSchema(plan, final, retryEdit),
+    stage ? stageSchema(stage) : stepSchema(plan, final, retryEdit, act),
     {
       target: 'draft-7',
       override: ({ jsonSchema }) => {
         delete jsonSchema.minimum
         delete jsonSchema.maximum
+        delete jsonSchema.default
       },
     },
   )
@@ -238,5 +242,40 @@ export function follow(cb: Callbacks) {
         sent = prefix.length
       }
     },
+  }
+}
+
+// The complete parts of a reply that was cut off: whole tools, edits or files, never half of one. They
+// were paid for, so only the rest is asked for again. An unfinished list means more was to come, so
+// such a step can never count as finished.
+export function finishedParts(raw: string): Record<string, unknown> | undefined {
+  const closers: string[] = []
+  let quoted = false
+  let kept = ''
+  let more = true
+  // An item of the list or map inside the step ends at a comma or its closing bracket.
+  const keep = (end: number) => {
+    kept = raw.slice(0, end) + closers.toReversed().join('')
+    more = closers.length > 1
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i]
+    if (quoted) {
+      if (char === '\\') i++
+      else if (char === '"') quoted = false
+    } else if (char === '"') quoted = true
+    else if (char === '{') closers.push('}')
+    else if (char === '[') closers.push(']')
+    else if (char === '}' || char === ']') {
+      closers.pop()
+      if (closers.length === 1 || closers.length === 2) keep(i + 1)
+    } else if (char === ',' && closers.length <= 2) keep(i)
+  }
+  try {
+    const value: unknown = JSON.parse(kept)
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return
+    return { ...value, ...(more ? { kind: 'continue' } : {}) }
+  } catch {
+    return
   }
 }

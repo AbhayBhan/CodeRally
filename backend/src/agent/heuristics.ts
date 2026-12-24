@@ -56,13 +56,14 @@ export function announcesEdits(answer: string) {
 }
 
 // The file a relative import leads to, if there is one.
-function importTarget(from: string, name: string, has: (path: string) => boolean) {
+export function importTarget(from: string, name: string, has: (path: string) => boolean) {
   const target = posix.join(posix.dirname(from), name)
   // TypeScript sources may be imported by the name of their compiled file.
   const stem = target.replace(/\.[cm]?jsx?$/, '')
   return [target, ...sourceEnds.map((end) => target + end), stem + '.ts', stem + '.tsx'].find(has)
 }
-const sourceEnds = ['.tsx', '.ts', '.jsx', '.js', '/index.tsx', '/index.ts', '/index.jsx', '/index.js']
+// main.ts comes before main.tsx, as in TypeScript and Vite.
+const sourceEnds = ['.ts', '.tsx', '.jsx', '.js', '/index.tsx', '/index.ts', '/index.jsx', '/index.js']
 const relativeImports = /(?:\bfrom|\bimport|\bimport\s*\(|url\()\s*['"]?(\.{1,2}\/[^'")\s]+)/g
 
 // The project files that a file's relative imports lead to.
@@ -89,6 +90,60 @@ export function unconnected(sources: Source[], created: string[]) {
   )
 }
 
+// A library that a module only declares, as in `declare const THREE: any`. Types and builds accept it, and
+// the page stops with a ReferenceError.
+export function declaredGlobals({ path, text }: Source, sources: Source[]): Diagnostic[] {
+  if (!/\.[jt]sx?$/.test(path) || path.endsWith('.d.ts')) return []
+  return text.split('\n').flatMap((code, i) => {
+    const name = /^\s*declare\s+(?:const|let|var)\s+(\w+)\s*:\s*any\b/.exec(code)?.[1]
+    const imported =
+      name && new RegExp(`^import\\s+(?:\\*\\s+as\\s+)?${name}\\s+from\\s+['"][^.'"]`, 'm')
+    if (!imported || !(name === 'THREE' || sources.some((f) => imported.test(f.text)))) return []
+    return [
+      {
+        path,
+        line: i + 1,
+        column: 1,
+        message: `Missing import: ${name} is only declared here, so it does not exist when the page runs. Import it instead.`,
+      },
+    ]
+  })
+}
+
+// The entry file without StrictMode, which starts every effect twice while developing. A game that does
+// not remove its first canvas then shows a dead one on top. The built app never starts twice.
+export function withoutStrictMode(text: string) {
+  if (!/<(?:React\.)?StrictMode>/.test(text)) return
+  return text
+    .replace(/<(?:React\.)?StrictMode>\s*([^]*?)\s*<\/(?:React\.)?StrictMode>/, '$1')
+    .replace(/^import \{\s*StrictMode,?\s*\} from ['"]react['"];?\n/m, '')
+    .replace(/(\{[^}]*?)\bStrictMode\b,?\s*([^}]*\} from ['"]react['"])/, '$1$2')
+}
+export const drawsItself =
+  /^(?:three|phaser|pixi\.js|@babylonjs\/core|babylonjs|playcanvas|p5|kaboom|excalibur)(?:@|$)/
+
+// A Three.js renderer that shows nothing, because its canvas never reaches the page or nothing draws.
+export function blankCanvas(sources: Source[]) {
+  const code = sources.filter((f) => !f.folder && /\.[cm]?[jt]sx?$/.test(f.path))
+  const owner = code.find((f) => /new\s+(?:\w+\.)?WebGLRenderer\s*\(/.test(f.text))
+  if (!owner) return
+  const some = (pattern: RegExp) => code.some((f) => pattern.test(f.text))
+  const options = [...owner.text.matchAll(/WebGLRenderer\s*\(([^)]*)\)/g)].map((m) => m[1])
+  if (!some(/\bdomElement\b/) && options.every((o) => !/\bcanvas\b/.test(o) && /^\s*(?:\{|$)/.test(o)))
+    return {
+      path: owner.path,
+      problem:
+        'creates a WebGLRenderer, but its canvas, renderer.domElement, is never added to the page. Append it to the container element and remove it again in the cleanup.',
+    }
+  // A composer draws in place of the renderer.
+  if (!some(/\.render\s*\(\s*[^\s(),<][^(),]*,/) && !some(/\bEffectComposer\b|\brenderAsync\b/))
+    return {
+      path: owner.path,
+      problem:
+        'creates a WebGLRenderer, but nothing ever calls renderer.render(scene, camera). Call it at the end of every frame of the animation loop, after the updates, and make sure that the loop starts.',
+    }
+}
+
 // The first line of a check failure that names the problem, not the command that ran.
 export function firstError(d: Diagnostic) {
   const lines = d.message
@@ -109,16 +164,31 @@ export function firstError(d: Diagnostic) {
 // instant projects, whose diagnostic holds the importing file.
 const missingImports = [
   /^(?<from>\S+?)\(\d+,\d+\): error TS\d+: Cannot find module '(?<name>(?:\.|src\/|@\/)[^']+)'/gm,
+  /^TS\d+: Cannot find module '(?<name>(?:\.|src\/|@\/)[^']+)'/gm,
   /Could not resolve "(?<name>\.[^"]+)" (?:from|in) "(?<from>[^"]+)"/g,
   /Failed to resolve import "(?<name>\.[^"]+)" from "(?<from>[^"]+)"/g,
   /Cannot import (?<name>\.\S+)\. Use a relative file/g,
 ]
 
+// TypeScript's syntax errors. While there is one, it reports no type errors at all.
+export const syntaxError = /^TS1(?:0\d\d|1[0-7]\d|18[0-5]):|^TS170(?:02|08|14):/
+
+// JSX in a .ts file fails with syntax errors that no edit can fix, because the name is wrong. Models
+// write it often. Text in strings and comments may look like JSX, so it is left out.
+export function jsxPath(path: string, text: string) {
+  if (!/\.[jt]s$/.test(path) || /\.d\.ts$/.test(path)) return path
+  const code = text.replace(
+    /\/\*[^]*?\*\/|`(?:\\[^]|[^`\\])*`|(["'])(?:\\.|(?!\1)[^\\\n])*\1|\/\/[^\n]*/g,
+    '""',
+  )
+  return /<\/(?:[A-Za-z][\w.]*)?>|<[A-Z][\w.]*(?:\s[^<>;]*)?\/>/.test(code) ? path + 'x' : path
+}
+
 // Models often miscount the folders in a relative import and then cannot see it. Say which path is
 // right when the project has the file.
-export function importHint(error: Diagnostic, sources: Source[]) {
+export function wrongImports(error: Diagnostic, sources: Source[]) {
   const files = sources.filter((f) => !f.folder).map((f) => f.path)
-  const hints = new Set<string>()
+  const found: { from: string; name: string; looked: string; same: string[]; paths: string[] }[] = []
   for (const pattern of missingImports)
     for (const { groups } of error.message.matchAll(pattern)) {
       const name = groups!.name
@@ -139,21 +209,84 @@ export function importHint(error: Diagnostic, sources: Source[]) {
           (!code || /\.[cm]?[jt]sx?$/.test(f)) &&
           posix.basename(plain(f)).toLowerCase() === stem,
       )
-      const written = same.slice(0, 3).map((f) => {
+      const paths = same.map((f) => {
         const path = posix.relative(posix.dirname(from), plain(f)) + (code ? ending : '')
-        return `'${path.startsWith('.') ? path : './' + path}'`
+        return path.startsWith('.') ? path : './' + path
       })
-      hints.add(
-        written.length
-          ? `In ${from}, change the import '${name}' to ${written.join(' or ')}. ${
-              relative
-                ? `'${name}' means ${looked}, which does not exist`
-                : 'Imports of project files are relative to the importing file'
-            }; the file is ${same.slice(0, 3).join(' or ')}.`
-          : `In ${from}, the import '${name}' means ${looked}, and no project file has that name. Create it or import the file that has what you need.`,
-      )
+      found.push({ from, name, looked, same, paths })
     }
+  return found
+}
+export function importHint(error: Diagnostic, sources: Source[]) {
+  const hints = new Set<string>()
+  for (const { from, name, looked, same, paths } of wrongImports(error, sources))
+    hints.add(
+      paths.length
+        ? `In ${from}, change the import '${name}' to ${paths
+            .slice(0, 3)
+            .map((p) => `'${p}'`)
+            .join(' or ')}. ${
+            name.startsWith('.')
+              ? `'${name}' means ${looked}, which does not exist`
+              : 'Imports of project files are relative to the importing file'
+          }; the file is ${same.slice(0, 3).join(' or ')}.`
+        : `In ${from}, the import '${name}' means ${looked}, and no project file has that name. Create it or import the file that has what you need.`,
+    )
   return hints.size ? [...hints].slice(0, 5).join('\n') : undefined
+}
+
+const hook =
+  /(?<![\w$])use(?:State|Ref|(?:Layout|Insertion)?Effect|Memo|Callback|Reducer|Context|Id|Transition|DeferredValue|ImperativeHandle|SyncExternalStore)(?![\w$])/y
+// A React hook called inside the function given to another hook. It passes every type check and then
+// the whole page fails, so it counts as an error of the check.
+export function nestedHooks({ path, text }: Source): Diagnostic[] {
+  if (!/\.[jt]sx?$/.test(path) || !/\buse(?:Effect|LayoutEffect|Memo|Callback)\b/.test(text)) return []
+  const found: Diagnostic[] = []
+  // Open brackets, with the hook whose call opened them.
+  const open: { close: string; hook?: string }[] = []
+  let called: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (char === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      const end = text.indexOf(text[i + 1] === '/' ? '\n' : '*/', i + 2)
+      if (end < 0) break
+      i = end
+    } else if (char === '"' || char === "'" || char === '`') {
+      for (i++; i < text.length && text[i] !== char && (char === '`' || text[i] !== '\n'); i++)
+        if (text[i] === '\\') i++
+    } else if ('([{'.includes(char)) {
+      open.push({
+        close: char === '(' ? ')' : char === '[' ? ']' : '}',
+        hook: char === '(' ? called : undefined,
+      })
+      called = undefined
+    } else if (')]}'.includes(char)) {
+      // Text this simple reading does not follow. Better to say nothing than to be wrong.
+      if (open.pop()?.close !== char) return []
+    } else if (char === 'u') {
+      hook.lastIndex = i
+      const name = hook.exec(text)?.[0]
+      if (!name) continue
+      i += name.length - 1
+      const next = /^\s*(<|\()/.exec(text.slice(i + 1, i + 40))
+      if (!next) continue
+      called = name
+      const outer = open.findLast((o) => o.hook)?.hook
+      const line = text.slice(0, i).split('\n')
+      if (outer)
+        found.push({
+          path,
+          line: line.length,
+          column: line.at(-1)!.length - name.length + 2,
+          message: `Invalid hook call: ${name} is called inside ${outer}, which breaks the whole page at run time. Call hooks only at the top level of a component. Here, ${
+            /Memo|Callback/.test(name)
+              ? 'use the plain value or function without ' + name
+              : 'move the call out to the component'
+          }.`,
+        })
+    }
+  }
+  return open.length ? [] : found
 }
 
 // The errors in a failed check, grouped so that the same trouble is recognized after a fix that moves
@@ -166,6 +299,11 @@ export function errorGroups(errors: Diagnostic[]) {
     else groups.set(key, { count: 1, text: text.slice(0, 240) })
   }
   for (const error of errors) {
+    const code = error.path && /^(TS\d+): (.+)/.exec(error.message)
+    if (code) {
+      add(error.path + ' ' + code[1], `${error.path}: ${code[2].trim()}`)
+      continue
+    }
     const typed = [...error.message.matchAll(/^(\S+?)\(\d+,\d+\): error (TS\d+): (.+)$/gm)]
     for (const [, path, code, text] of typed) add(path + ' ' + code, `${path}: ${text.trim()}`)
     if (typed.length) continue

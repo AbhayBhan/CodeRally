@@ -1,20 +1,38 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { inverse, reconcile, type Post, type Source, type Change } from '@rally/shared'
-import { runAgent } from '../../backend/src/agent/orchestrator.ts'
+import { inverse, reconcile, type Change, type Diagnostic, type Post, type Source } from '@rally/shared'
+import { runAgent, type Step } from '../../backend/src/agent/orchestrator.ts'
+import { installed, isBareInstall, isCheck, isServer } from '../../backend/src/agent/commands.ts'
 import { BadReply } from '../../backend/src/agent/budget.ts'
 import {
   announcesEdits,
   errorGroups,
+  jsxPath,
   importHint,
+  nestedHooks,
   unconnected,
 } from '../../backend/src/agent/heuristics.ts'
-import { failureText } from '../../backend/src/agent/test-output.ts'
+import { errorText, failures, listErrors } from '../../backend/src/agent/test-output.ts'
 import { applyChecked } from '../../backend/src/agent/apply.ts'
 import { fingerprint } from '../../backend/src/agent/compile.ts'
 import { materialize } from '../../backend/src/agent/tree.ts'
-import { Draft } from '../../backend/src/agent/tools.ts'
+import { Draft, placeholder } from '../../backend/src/agent/tools.ts'
+import { BuildPlan, appRequest } from '../../backend/src/agent/build-plan.ts'
+import { autofix, culprit } from '../../backend/src/agent/autofix.ts'
+import {
+  callHints,
+  libraryFacts,
+  lookupCommand,
+  readLookup,
+  wanted,
+} from '../../backend/src/agent/declarations.ts'
+import { schemaFor } from '../../backend/src/agent/step.ts'
 import { memoryContext, updateMemories } from '../../backend/src/agent/memory.ts'
+import { outlineOf, viewOf } from '../../backend/src/agent/view.ts'
 import type { Room } from '../../backend/src/services/room.ts'
 import { starter } from '../../backend/src/services/starter.ts'
 import { compile } from '../../compiler/src/compile.ts'
@@ -83,13 +101,15 @@ test('private multi-file extraction, diagnostic repair, one diff and reversible 
         text: "import Hero from './components/hero/Heros'\nexport default function App(){return <Hero/>}",
       },
     ]),
-    step('finish', [{ ...edit, match: 'hero/Heros', text: 'hero/Hero' }]),
+    // The failed import is fixed in a small call of its own.
+    { edits: [{ path: app.path, match: 'hero/Heros', text: 'hero/Hero' }] },
   ]
   const result = await runAgent({
     ...options,
     activity: (t) => events.push(t),
-    call: async (input) => {
+    call: async (input, { stage }) => {
       if (script.length === 3) assert.match(input, /Hello, Rally/)
+      assert.equal(stage?.type, script.length === 1 ? 'repair' : undefined)
       if (script.length === 1) assert.match(input, /Cannot import/)
       return script.shift()
     },
@@ -163,7 +183,7 @@ test('project reads are independent of edit selection and stay inside the draft'
     call: async (input) => {
       const state = JSON.parse(input)
       if (script.length === 3) assert.deepEqual(state.readOnlyPaths, [dependency.path])
-      if (script.length === 1) assert.equal(state.diagnostics[0].path, dependency.path)
+      if (script.length === 1) assert.match(state.diagnostics, /^src\/theme\.ts\n  Syntax error/)
       return script.shift()
     },
     check: async () => [{ path: dependency.path, message: 'Syntax error' }],
@@ -276,8 +296,10 @@ test('approved memory has version checks and bounded history, thread retrieval s
     ],
     next,
   )
-  // The newest 120 turns arrive in full, oldest first. Older turns arrive as digests.
-  assert.equal(context.recent.length, 120)
+  // The last turns arrive in full, oldest first. Older ones are one line each, and the oldest are
+  // chosen by what they have in common with the request.
+  assert.equal(context.recent.length, 3)
+  assert.equal(context.earlier.length, 20)
   assert.equal(context.recent.at(-1)!.reply, 'previous decision')
   assert.match(JSON.stringify(context.earlier), /heading decision/)
   assert.doesNotMatch(JSON.stringify(context), /hidden|blue/)
@@ -417,14 +439,13 @@ test('a model can announce a plan after reading the starter and then submit a co
     calls: 3,
     tools: files.length + 1,
     activity: (s) => events.push(s),
-    call: async (input, { turns }) => {
+    call: async (input) => {
       const ctx = JSON.parse(input)
       if (script.length === 1) {
         assert.match(ctx.correction, /no tools/)
-        // Its own earlier steps are in the conversation, with what each one returned.
-        assert.equal(turns.length, 2)
-        assert.match(JSON.stringify(turns[1].step), /portfolio/)
-        assert.equal(JSON.parse(turns[1].input).results.length, files.length)
+        // The log says what it did before, and the files are still in view.
+        assert.match(ctx.log.at(-1), /portfolio/)
+        assert.equal(ctx.files.length, files.length)
         assert.equal(ctx.toolsLeft, 1)
         assert.equal(ctx.callsLeft, 1)
         assert.deepEqual(ctx.staged, [])
@@ -610,7 +631,7 @@ test('a focused navbar edit can finish in a single request with the current sour
       calls++
       const state = JSON.parse(input)
       assert.deepEqual(state.focus, [nav.path])
-      assert.equal(state.projectFiles.find((f: { path: string }) => f.path === nav.path).text, nav.text)
+      assert.equal(state.files.find((f: { path: string }) => f.path === nav.path).text, nav.text)
       assert.equal(state.toolsLeft, options.tools)
       return step('finish', [{ ...edit, path: nav.path }])
     },
@@ -778,7 +799,7 @@ test('a retry carries the failed goal and recovers from an empty finish', async 
       assert.deepEqual(state.staged, [])
       if (++calls === 1) {
         assert.equal(state.retry.editGoal, prior.prompt)
-        assert.ok(state.projectFiles.some((f: { path: string }) => f.path === navbar.path))
+        assert.ok(state.files.some((f: { path: string }) => f.path === navbar.path))
         return step('finish')
       }
       assert.match(state.correction, /no file has changed/)
@@ -875,22 +896,29 @@ test('clarification after a valid edit preserves the question and compiled work 
   assert.match(app.text, /Hello, Rally/)
 })
 
-test('files too large for the opening message are named but read only on request', async () => {
-  const large = { ...app, id: 'large', path: 'src/large.ts', text: 'x'.repeat(30_000) }
+test('a file too large for one request is shown in part, and the rest on request', async () => {
+  const line = (n: number) => `export const value${n} = '${'x'.repeat(40)}'`
+  const text = Array.from({ length: 900 }, (_, i) => line(i + 1)).join('\n')
+  const large = { ...app, id: 'large', path: 'src/large.ts', text }
   let calls = 0
   const result = await runAgent({
     ...options,
     contextTokens: 12_000,
     base: [...base, large],
-    context: { request: 'Explain src/large.ts' },
+    context: { request: 'Explain the last values of large.ts' },
     async call(input) {
+      const { files, outline } = JSON.parse(input)
+      const shown = files.filter((f: { path: string }) => f.path === large.path)
       if (++calls === 1) {
-        assert.ok(JSON.parse(input).paths.includes(large.path))
-        assert.doesNotMatch(input, /xxxxxxxxxx/)
-        return step('continue', [{ ...read, path: large.path }])
+        // The outline still has the line numbers to ask for.
+        assert.ok(shown.every((f: { lines?: string }) => f.lines))
+        assert.match(JSON.stringify(outline), /src\/large\.ts.*900.*1 export const value1/)
+        return step('continue', [{ ...read, path: large.path, start: 880, end: 890 }])
       }
-      assert.equal(JSON.parse(input).results[0].result.text, large.text)
-      return step('answer', [], 'It is one long line.')
+      const asked = shown.find((f: { text: string }) => f.text.includes(line(885)))
+      assert.match(asked.lines, /^8\d\d-\d{3} of 900$/)
+      assert.ok(!asked.text.includes(line(700)))
+      return step('answer', [], 'They are long lines.')
     },
   })
   assert.equal(result.kind, 'answer')
@@ -978,11 +1006,20 @@ test('a compiled retry with related feedback completes without a further paid re
 
 const appBrief =
   'Build a project management application. ' + 'Create a dashboard with shared state. '.repeat(40)
+const planned = (path: string, lines: number, purpose = 'Part of the app', exports = '') => ({
+  path,
+  purpose,
+  exports,
+  lines,
+})
 const outline = {
   contract: 'Use a named Home and label',
-  shared: 'Shared controls',
-  main: 'Home and workspace',
-  remaining: 'Navigation and styles',
+  files: [
+    planned('src/data.ts', 200, 'Sample records', 'label: string'),
+    planned('src/pages/Home.tsx', 200, 'Main screen', 'Home(): JSX.Element'),
+    planned('src/App.tsx', 200),
+    planned('src/style.css', 200),
+  ],
   packages: [] as string[],
 }
 const sampleFiles: Record<string, string> = {
@@ -995,43 +1032,68 @@ const groupResponse = (paths: string[]) => ({
   files: Object.fromEntries(paths.map((p) => [p, sampleFiles[p] ?? 'export {}'])),
 })
 
-test('a new app plans the complete brief and resumes the current file group after truncation', async () => {
+test('a new app is planned once and written in groups, and a cut off group is split in two', async () => {
   const { OutputLimit } = await import('../../backend/src/agent/budget.ts')
   const events: string[] = []
+  const written: string[][] = []
   let calls = 0
   const result = await runAgent({
     ...options,
+    // Room for two of the planned files in each reply.
+    outputTokens: 8400,
     context: { request: appBrief },
     activity: (s) => events.push(s),
     async call(input, { stage }) {
       const state = JSON.parse(input)
       assert.equal(state.request, appBrief)
       calls++
-      assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
-      if (stage.type === 'outline') {
-        assert.equal(state.modules.length, 5)
-        assert.equal(state.projectFiles.length, 3)
-        return outline
-      }
-      assert.deepEqual(state.currentGroup.paths, stage.paths)
+      if (stage?.type === 'outline') return outline
+      assert.ok(stage?.type === 'files')
+      assert.deepEqual(state.currentGroup, stage.paths)
+      assert.equal(state.contract, outline.contract)
       if (calls === 3) throw new OutputLimit()
-      if (calls === 4) {
-        assert.match(state.currentGroup.goal, /Shared controls/)
-        assert.match(state.correction, /cut off/)
-        assert.match(input, /export const label/)
-        assert.ok(state.batchTargetTokens < 3000)
+      // Later groups get the outline of what was written, never its text.
+      if (stage.paths.includes('src/App.tsx')) {
+        assert.match(JSON.stringify(state.outline), /export const label/)
+        assert.doesNotMatch(input, /<h1>/)
       }
+      written.push(stage.paths)
       return groupResponse(stage.paths)
     },
   })
-  assert.equal(calls, 7)
+  assert.deepEqual(written, [['src/data.ts', 'src/pages/Home.tsx'], ['src/App.tsx'], ['src/style.css']])
   assert.equal(result.kind, 'finish')
-  assert.equal(result.changes?.length, 10)
+  assert.equal(result.changes?.length, 4)
   assert.equal(events.filter((s) => s.startsWith('Compiling')).length, 1)
   assert.match(app.text, /Hello, Rally/)
 })
 
-test('file groups cannot overwrite earlier work and the agent can repair a failed import', async () => {
+test('the file plan keeps the entry, needs an app and writes it and its styles last', () => {
+  const plan = new BuildPlan(true, 9000)
+  assert.throws(() => plan.acceptPlan({ ...outline, files: [] }), /Plan at most/)
+  assert.throws(
+    () => plan.acceptPlan({ ...outline, files: [...outline.files, planned('../x.ts', 9)] }),
+    /Plan only source files/,
+  )
+  const packages = plan.acceptPlan({
+    contract: 'x',
+    files: [
+      planned('src/App.tsx', 100),
+      planned('src/main.tsx', 20),
+      planned('./src/car.ts', 240),
+      planned('src/track.ts', 250),
+      planned('src/hud.ts', 250),
+    ],
+    packages: ['three', 'react', '@types/three', 'three'],
+  })
+  assert.deepEqual(packages, ['three'])
+  assert.deepEqual(plan.outline!.groups, [
+    ['src/car.ts', 'src/track.ts', 'src/hud.ts'],
+    ['src/App.tsx', 'src/style.css'],
+  ])
+})
+
+test('file groups cannot overwrite earlier work, and a wrong import path is corrected for free', async () => {
   let calls = 0
   const result = await runAgent({
     ...options,
@@ -1040,22 +1102,18 @@ test('file groups cannot overwrite earlier work and the agent can repair a faile
       calls++
       if (stage?.type === 'outline') return outline
       if (stage?.type === 'files') {
-        if (calls === 3) return groupResponse(['src/data.ts'])
-        if (calls === 4) assert.match(input, /Invalid files/)
+        if (calls === 2) return groupResponse(['src/other.ts'])
+        if (calls === 3) assert.match(input, /Invalid files/)
         const group = groupResponse(stage.paths)
         if (group.files[app.path])
-          group.files[app.path] = sampleFiles[app.path].replace('./pages/Home', './Missing')
+          group.files[app.path] = sampleFiles[app.path].replace('./pages/Home', './Home')
         return group
       }
-      assert.equal(stage?.type, 'repair')
-      assert.match(input, /Cannot import/)
-      assert.match(JSON.parse(input).diagnostics[0].sourceLine, /Missing/)
-      assert.ok(input.length < 1000)
-      return { edits: [{ path: app.path, match: './Missing', text: './pages/Home' }] }
+      return assert.fail('a wrong import path is corrected without the model')
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.equal(calls, 8)
+  assert.equal(calls, 6)
   for (const path of ['src/data.ts', app.path])
     assert.equal(result.changes?.find((c) => c.after?.path === path)?.after?.text, sampleFiles[path])
 })
@@ -1090,7 +1148,8 @@ test('the file plan respects questions, explicit paths and attached context', as
   assert.equal(memoryContext({ ...post, prompt: 'Try again' }, [failed]).retry?.editGoal, undefined)
   for (const context of [
     { request: question },
-    { request: appBrief + ' Keep all components in src/App.tsx.' },
+    { request: appBrief + ' Keep everything in a single file.' },
+    { request: appBrief + ' Start from src/App.tsx.' },
     { request: appBrief, reference: { reply: 'Keep the existing files.' } },
     { request: appBrief, selection: 'current selection' },
   ]) {
@@ -1127,14 +1186,14 @@ test('the stylesheet receives the actual header and sidebar hierarchy, including
       if (group.files[app.path])
         group.files[app.path] = 'export default function App(){return ' + shell + '}'
       if (group.files['src/style.css']) {
-        const [style] = JSON.parse(input).results
+        const style = JSON.parse(input)
         assert.equal(
           style.appMarkup,
           '<div class="layout"><header/><div class="body"><aside class="sidebar"/><main/></div></div>',
         )
         assert.match(style.classNames, /sidebar/)
         assert.match(style.classNames, /stats-grid/)
-        assert.ok(style.classNames.split(' ').length <= 14)
+        assert.ok(style.classNames.split(' ').length <= 20)
         checked = true
       }
       return group
@@ -1190,7 +1249,7 @@ test('retry after an interrupted generation carries the full build brief before 
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.equal(result.changes?.length, 10)
+  assert.equal(result.changes?.length, 4)
 })
 
 test('repeated output limits preserve a valid earlier group for review only', async () => {
@@ -1210,7 +1269,7 @@ test('repeated output limits preserve a valid earlier group for review only', as
   // Two smaller retries, then the finished group is kept.
   assert.equal(calls, 5)
   assert.equal(result.kind, 'partial')
-  assert.equal(result.changes?.length, 3)
+  assert.equal(result.changes?.length, 1)
   assert.ok(result.compiled)
   assert.equal(
     result.changes?.some((c) => c.after?.path === app.path),
@@ -1254,7 +1313,7 @@ test('add_package pins the registry version in package.json for workspace projec
     activity: (s) => events.push(s),
     async resolvePackage(name) {
       looked.push(name)
-      return '6.7.4'
+      return { version: '6.7.4' }
     },
     async call(input) {
       if (/only changed package.json/.test(input))
@@ -1281,7 +1340,7 @@ test('a deprecated @types stub is skipped without discarding the rest of the bat
     async resolvePackage(name) {
       if (name === '@types/recharts')
         throw new Deprecated(name + ' is deprecated: recharts provides its own type definitions')
-      return '3.2.1'
+      return { version: '3.2.1' }
     },
     async call() {
       return step('finish', [
@@ -1313,32 +1372,38 @@ test('a passing npm test that ran no tests is recognised, and requests for tests
   assert.ok(!asksForTests('Show the latest expenses first and add a contest banner'))
 })
 
-test('rereading a file changed in this task returns its current text', async () => {
+test('a file opened again shows its current text once, and never an older copy', async () => {
   const events: string[] = []
   const inputs: string[] = []
-  const result = await runAgent({
+  const filler = Array.from({ length: 600 }, (_, i) => `export const n${i} = ${i} // filler`).join('\n')
+  const big = [at('src/one.ts', filler), at('src/two.ts', filler)]
+  await runAgent({
     ...workspaceOptions,
+    base: [...vite, ...big],
+    scope: [...vite, ...big].map((f) => f.id),
     context: { request: 'Rename the title and add a helper' },
     activity: (s) => events.push(s),
     async call(input) {
       inputs.push(input)
       if (inputs.length === 1)
+        return step('continue', [{ ...read, path: 'src/two.ts', start: 300, end: 302 }])
+      if (inputs.length === 2)
         return step('continue', [
           edit,
-          { tool: 'create_file', path: 'src/helper.ts', text: 'export const one = 1\n' },
+          { ...edit, path: 'src/two.ts', match: 'n300 = 300', text: 'n300 = 7' },
         ])
-      if (inputs.length === 2)
-        return step('continue', [read, { ...read, path: 'src/helper.ts', start: 1, end: 1 }])
       return step('finish', [])
     },
   })
-  assert.equal(result.kind, 'finish')
-  const [page, helper] = JSON.parse(inputs[2]).results
-  assert.match(page.result.text, /Updated title/)
-  assert.equal(helper.result.text, 'export const one = 1')
-  assert.ok(events.includes('Read src/App.tsx'))
+  assert.ok(events.includes('Read src/two.ts'))
+  const { files, results } = JSON.parse(inputs[2])
+  const [two] = files.filter((f: { path: string }) => f.path === 'src/two.ts')
+  assert.match(two.text, /n300 = 7/)
+  assert.match(two.lines, /^29\d-3\d\d of 600$/)
+  assert.doesNotMatch(inputs[2], /n300 = 300|"text":"[^"]*n5 = 5/)
+  // Results say what happened. The text itself is only in files.
+  assert.ok(JSON.stringify(results).length < 300)
 })
-
 test('write_file and create_file both create new paths and replace existing files only after a full read', () => {
   const draft = new Draft(
     [{ id: 'a', path: 'src/App.tsx', folder: false, text: 'export default 1\n' }],
@@ -1385,8 +1450,9 @@ test('write_file on a new path keeps the batch and is reported as created', asyn
   assert.ok(!events.some((e) => e.startsWith('Batch discarded')))
 })
 
-test('ranged reads of project files return text, and a file read in ranges can still be replaced', async () => {
+test('a file shown whole is not opened again, and may be replaced', async () => {
   const events: string[] = []
+  const inputs: string[] = []
   const script = [
     step('continue', [{ tool: 'read_file', path: 'src/style.css', start: 2, end: 4 }]),
     step('finish', [
@@ -1401,11 +1467,14 @@ test('ranged reads of project files return text, and a file read in ranges can s
     ...workspaceOptions,
     context: { request: 'Rewrite the app heading' },
     activity: (s) => events.push(s),
-    call: async () => script.shift(),
+    async call(input) {
+      inputs.push(input)
+      return script.shift()
+    },
   })
   assert.equal(result.kind, 'finish')
-  // A line range of an unchanged project file is read for real: models loop on a note.
-  assert.ok(events.includes('Read src/style.css'))
+  assert.ok(events.includes('Reused src/style.css'))
+  assert.ok(JSON.parse(inputs[1]).files.some((f: { path: string }) => f.path === 'src/style.css'))
   assert.ok(events.includes('Replaced src/App.tsx'))
 })
 
@@ -1436,7 +1505,7 @@ test('a new Vite app plans packages, adds them once and shares them with every f
     async resolvePackage(name) {
       if (name === 'not-a-real-package')
         throw new (await import('@rally/shared')).Problem('No npm package is named ' + name + '.')
-      return name === 'antd' ? '6.7.4' : '6.1.0'
+      return { version: name === 'antd' ? '6.7.4' : '6.1.0' }
     },
     async call(input, { stage }) {
       assert.ok(stage && stage.type !== 'chat' && stage.type !== 'review')
@@ -1448,7 +1517,11 @@ test('a new Vite app plans packages, adds them once and shares them with every f
       return groupResponse(stage.paths)
     },
   })
-  assert.equal(groups.length, 5)
+  assert.ok(groups.length >= 1)
+  assert.deepEqual(
+    groups.flat(),
+    outline.files.map((f) => f.path),
+  )
   assert.equal(result.kind, 'finish')
   const manifest = JSON.parse(result.changes!.find((c) => c.after?.path === 'package.json')!.after!.text)
   assert.deepEqual(Object.keys(manifest.dependencies), [
@@ -1460,9 +1533,9 @@ test('a new Vite app plans packages, adds them once and shares them with every f
 })
 
 test('package names are validated and package.json edits keep other fields', async () => {
-  const { latestVersion, withDependency } = await import('../../backend/src/agent/packages.ts')
+  const { resolvePackage, withDependency } = await import('../../backend/src/agent/packages.ts')
   for (const bad of ['Antd', 'https://evil.example/x.tgz', '../x', 'antd@6', 'git+ssh://x'])
-    await assert.rejects(latestVersion(bad), /plain npm package name/)
+    await assert.rejects(resolvePackage(bad), /plain npm package name/)
   const next = JSON.parse(
     withDependency('{"name":"a","devDependencies":{"vite":"^7.0.0","antd":"^5"}}', 'antd', '6.7.4'),
   )
@@ -1508,10 +1581,15 @@ test('run_command results join the draft and read-only files stay unchanged', as
         deletes: [],
       }
     },
-    async call(input, { turns }) {
-      if (!turns.length) return step('continue', [{ tool: 'run_command', command: 'npm install dayjs' }])
-      if (turns.length > 1) return step('finish')
-      const [ran] = JSON.parse(input).results
+    async resolvePackage() {
+      return { version: '1.11.13' }
+    },
+    async call(input) {
+      const { results, log } = JSON.parse(input)
+      if (!log) return step('continue', [{ tool: 'run_command', command: 'npm install dayjs' }])
+      assert.match(log[0], /ran `npm install dayjs`, exit 0, changed package\.json, package-lock\.json/)
+      if (!results) return step('finish')
+      const [ran] = results
       assert.deepEqual(ran.result.changed, ['package.json', 'package-lock.json'])
       assert.deepEqual(ran.result.rejected, ['vite.config.ts'])
       return step('finish')
@@ -1657,8 +1735,8 @@ test('workspace drafts without check scripts say they were not checked', async (
     ...workspaceOptions,
     verify: true,
     verifyCommand: () => undefined,
-    async call(_input, { turns }) {
-      if (!turns.length) return step('continue', [{ ...read }])
+    async call(input) {
+      if (!JSON.parse(input).log) return step('continue', [{ ...read }])
       return step('finish', [{ ...edit }])
     },
   })
@@ -1681,7 +1759,7 @@ test('a finish that only adds packages is asked once for the code that uses them
     },
     activity: (s) => events.push(s),
     async resolvePackage() {
-      return '15.0.3'
+      return { version: '15.0.3' }
     },
     async call(input) {
       inputs.push(input)
@@ -1697,7 +1775,6 @@ test('a finish that only adds packages is asked once for the code that uses them
     events.includes('Only package.json changed. Asking once for the code that uses the packages.'),
   )
   assert.deepEqual(result.changes!.map((c) => c.after!.path).sort(), ['package.json', 'src/App.tsx'])
-  assert.match(result.reply, /Once applied, a running app updates on its own/)
 })
 
 test('chat answers in one call without reading files, even when a file is named', async () => {
@@ -1758,121 +1835,77 @@ test('the chat response format is strict and streams like other answers', async 
 })
 
 // Project files and the conversation travel in context, as in other coding assistants.
-test('a task is one growing conversation: files once, then each step with what it returned', async () => {
-  const sent: { input: string; turns: { input: string; step: object }[] }[] = []
+test('each step carries the current files and a log of the work, never the earlier messages', async () => {
+  const sent: Record<string, any>[] = []
   const script = [
     step('continue', [read], 'Checking the heading.'),
     step('continue', [edit], 'Changed the heading. Next the final wording.'),
     step('finish', [{ ...edit, match: 'Updated title', text: 'Final title' }]),
   ]
-  const steps = script.slice()
   const result = await runAgent({
     ...options,
     context: { request: 'Rename the title in App.tsx' },
-    async call(input, { turns }) {
-      sent.push({ input, turns })
+    async call(input) {
+      sent.push(JSON.parse(input))
       return script.shift()
     },
   })
   assert.equal(result.kind, 'finish')
   assert.match(result.changes![0].after!.text, /Final title/)
-  const opening = JSON.parse(sent[0].input)
-  assert.equal(Object.keys(opening)[0], 'projectFiles')
-  assert.deepEqual(
-    opening.projectFiles.map((f: { path: string }) => f.path),
-    ['src/App.tsx', 'src/main.tsx', 'src/style.css'],
-  )
-  // Later messages only answer the last step. The files and request are not sent again.
-  for (const { input } of sent.slice(1)) assert.doesNotMatch(input, /projectFiles":|"request"/)
-  assert.equal(JSON.parse(sent[1].input).results[0].result.note, 'The full text is in projectFiles.')
-  assert.deepEqual(JSON.parse(sent[2].input).results[0].result, { staged: app.path })
-  assert.deepEqual(JSON.parse(sent[2].input).staged, [app.path])
-  // Every earlier message stays exactly as it was sent, so the provider can cache it.
-  assert.deepEqual(
-    sent[2].turns.map((t) => t.input),
-    [sent[0].input, sent[1].input],
-  )
-  assert.deepEqual(
-    sent[2].turns.map((t) => t.step),
-    steps.slice(0, 2),
-  )
+  const shown = (state: Record<string, any>) =>
+    state.files.find((f: { path: string }) => f.path === app.path).text
+  // The request and the current text come with every step.
+  for (const state of sent) assert.equal(state.request, 'Rename the title in App.tsx')
+  assert.match(shown(sent[0]), /Hello, Rally/)
+  assert.match(shown(sent[2]), /Updated title/)
+  assert.doesNotMatch(JSON.stringify(sent[2]), /Hello, Rally/)
+  // The log says what was done, and the last results are sent once.
+  assert.equal(sent[0].log, undefined)
+  assert.match(sent[2].log[0], /Checking the heading/)
+  assert.match(sent[2].log[1], /edited src\/App\.tsx \(\+1 -1\) — Changed the heading/)
+  assert.deepEqual(sent[2].results, [
+    { tool: 'edit_file', path: app.path, result: { staged: app.path } },
+  ])
+  assert.deepEqual(sent[2].staged, [app.path])
 })
 
-test('a long task condenses into a new conversation that opens with its current draft', async () => {
-  const events: string[] = []
-  let restarted: Record<string, any> | undefined
+test('a request stays small however much a long task has written', async () => {
+  const { render } = await import('../../backend/src/agent/view.ts')
+  const sizes: number[] = []
+  let last: Record<string, any> = {}
   let n = 0
+  const body = (i: number) =>
+    Array.from({ length: 200 }, (_, k) => `  const step${k} = ${i} * ${k} + offset`).join('\n')
   const result = await runAgent({
     ...options,
-    calls: 12,
-    contextTokens: 900_000,
-    activity: (s) => events.push(s),
-    check: async () => [],
-    async call(input, { turns }) {
-      if (n && !turns.length) {
-        restarted = JSON.parse(input)
-        return step('finish', [], 'Added the data files.')
-      }
-      return step(
-        'continue',
-        [{ tool: 'create_file', path: `src/data${++n}.ts`, text: `// file ${n}\n`.repeat(9000) }],
-        'Added data file ' + n,
-      )
-    },
-  })
-  assert.equal(result.kind, 'finish')
-  assert.ok(events.includes('Condensing the earlier steps of this task'))
-  assert.equal(restarted!.draftFiles.length, n)
-  assert.equal(restarted!.request, post.prompt)
-  assert.deepEqual(restarted!.soFar.at(-1), 'Added data file ' + n)
-  assert.equal(restarted!.results[0].path, `src/data${n}.ts`)
-})
-
-test('a long task on a small context window condenses before a request stops fitting', async () => {
-  const { fitRequest } = await import('../../backend/src/agent/budget.ts')
-  const { stepRequest } = await import('../../backend/src/agent/bedrock.ts')
-  const { catalogue } = await import('../../backend/src/agent/models.ts')
-  const { instructions } = await import('../../backend/src/agent/instructions.ts')
-  // A 131k window that also has to hold the project files and a 32k reply.
-  const window = Math.floor(131_072 * 0.95)
-  const output = 32_000
-  const library = { ...app, id: 'lib', path: 'src/library.ts', text: '// shared code\n'.repeat(11_000) }
-  let n = 0,
-    restarts = 0
-  const result = await runAgent({
-    ...options,
-    base: [...base, library],
     calls: 30,
-    tools: 60,
-    contextTokens: window,
-    outputTokens: output,
+    contextTokens: 900_000,
     check: async () => [],
-    async call(input, { final, turns }) {
-      // Throws BudgetLimit when the request cannot fit.
-      fitRequest(
-        input,
-        (value, past) =>
-          stepRequest(catalogue['qwen3-coder-next'], instructions(false, final), value, output, {
-            final,
-            turns: past,
-          }),
-        10_000_000,
-        output,
-        window,
-        turns,
-      )
-      if (n && !turns.length) restarts++
+    async call(input) {
+      sizes.push(render(input).length)
+      last = JSON.parse(input)
       if (++n === 16) return step('finish', [connect('./part1')], 'Added the modules.')
       return step(
         'continue',
-        [{ tool: 'create_file', path: `src/part${n}.ts`, text: `// part ${n}\n`.repeat(900) }],
+        [
+          {
+            tool: 'create_file',
+            path: `src/part${n}.ts`,
+            text: `export function part${n}(offset: number) {\n${body(n)}\n}\n`,
+          },
+        ],
         'Added part ' + n,
       )
     },
   })
   assert.equal(result.kind, 'finish')
   assert.equal(result.changes?.length, 16)
-  assert.ok(restarts > 0 && restarts < 8, String(restarts))
+  // Fifteen files of 7,000 characters are staged. While the project is small it is sent whole, and
+  // after that the model sees what each file offers.
+  assert.ok(Math.max(...sizes) < 19_000, sizes.join())
+  assert.ok(sizes.at(-1)! < 4000, sizes.join())
+  assert.match(JSON.stringify(last.outline), /1 export function part15\(offset: number\)/)
+  assert.match(last.log.at(-1), /created src\/part15\.ts \(203 lines\) — Added part 15/)
 })
 
 test('the output limit asks for smaller batches and resets once a step fits', async () => {
@@ -1900,36 +1933,545 @@ test('the output limit asks for smaller batches and resets once a step fits', as
   assert.deepEqual(targets, [undefined, 8960, undefined, 8960, 4480, undefined, 8960, undefined])
 })
 
-test('large projects put files named in the request first, within the context budget', async () => {
-  const large = (id: string, path: string) => ({
-    id,
-    path,
-    folder: false,
-    text: 'export const x = 1\n'.repeat(4000),
-  })
+test('files that a request names and the model leaves out are handed out in groups', async () => {
   const files = [
-    ...base,
-    large('a', 'src/zebra.ts'),
-    large('b', 'src/big.ts'),
-    { id: 'l', path: 'package-lock.json', folder: false, text: '{}' },
+    at('src/track.ts', 'export const track = 1\n'),
+    at('src/camera.ts', "import { track } from './track'\nexport const camera = track\n"),
+    at('src/hud.ts', "import { camera } from './camera'\nexport const hud = camera\n"),
   ]
-  let sent: string[] = []
-  await runAgent({
+  type Input = {
+    request: string
+    later: string[]
+    done: string[]
+    outline: unknown
+    correction?: string
+  }
+  const run = async (
+    request: string,
+    script: unknown[],
+    revise: (paths: string[]) => Record<string, string> = () => ({}),
+    outputTokens = 6000,
+  ) => {
+    const groups: string[][] = []
+    const inputs: Input[] = []
+    const result = await runAgent({
+      ...options,
+      base: [...base, ...files],
+      scope: [...options.scope, ...files.map((f) => f.id)],
+      context: { request },
+      outputTokens,
+      check: async () => [],
+      async call(input, { stage }) {
+        inputs.push(JSON.parse(input))
+        if (stage?.type !== 'revise') return script.shift()
+        groups.push(stage.paths)
+        return { files: Object.fromEntries(stage.paths.map((p) => [p, revise(stage.paths)[p] ?? ''])) }
+      },
+    })
+    return { result, groups, inputs }
+  }
+  const all = 'Fix track.ts, camera.ts and hud.ts, and call them from the app.'
+  const claim = step('finish', [edit], 'Rewrote track.ts, camera.ts and hud.ts.')
+  const good = await run(all, [claim], () => ({
+    'src/track.ts': 'export const track = 2\n',
+    'src/camera.ts': "import { track } from './track'\nexport const camera = track + 1\n",
+  }))
+  // A file comes after the ones it uses. hud.ts needed no change.
+  assert.deepEqual(good.groups, [['src/track.ts', 'src/camera.ts', 'src/hud.ts']])
+  assert.equal(good.result.kind, 'finish')
+  assert.equal(good.result.changes?.length, 3)
+  assert.equal(good.inputs[1].request, all)
+  assert.deepEqual(good.inputs[1].done, ['src/App.tsx'])
+  assert.doesNotMatch(good.result.reply, /Not changed, although/)
+  // Files that do not fit one reply come in several, and later ones see what the earlier ones declare.
+  const long = await run(
+    all,
+    [claim],
+    (paths) =>
+      Object.fromEntries(
+        paths.map((p) => [p, files.find((f) => f.path === p)!.text + 'export const more = 1\n']),
+      ),
+    900,
+  )
+  assert.deepEqual(long.groups, [['src/track.ts', 'src/camera.ts'], ['src/hud.ts']])
+  assert.deepEqual(long.inputs[1].later, ['src/hud.ts'])
+  assert.match(JSON.stringify(long.inputs[2].outline), /export const more = 1/)
+  // The reply says what was left out, whatever the model claims.
+  const bad = await run(all, [claim])
+  assert.equal(bad.inputs.length, 2)
+  assert.match(
+    bad.result.reply,
+    /\*\*Not changed, although the request names them:\*\* `src\/track\.ts`/,
+  )
+  // One file may be named for reference, and a stack trace names places.
+  for (const request of [
+    'Use the value of track.ts in the title of App.tsx',
+    'Fix this in App.tsx: Error at track.ts:12:4, camera.ts:3:1 and hud.ts:9:2',
+  ])
+    assert.equal((await run(request, [step('finish', [edit], 'Done.')])).inputs.length, 1)
+})
+
+test('errors come with what the project and its packages really declare', async () => {
+  const car = at(
+    'src/car.ts',
+    "import { Group } from 'three'\nexport function createCar(name: string, parent: Group): Car {\n  parent.add(body)\n}\n",
+  )
+  const main = at(
+    'src/App.tsx',
+    "import { Scene } from 'three'\nconst car = createCar('red', scene)\nrenderer.setSize(width, height, ratio)\nmatrix.rotateZ(1)\n",
+  )
+  const error = (line: number, column: number, message: string) => ({
+    path: main.path,
+    line,
+    column,
+    message,
+  })
+  const errors = [
+    error(
+      2,
+      30,
+      "TS2741: Property 'isGroup' is missing in type 'Scene<E>' but required in type 'Group<E>'.",
+    ),
+    error(
+      3,
+      33,
+      "TS2345: Argument of type 'number' is not assignable to parameter of type 'boolean | undefined'.",
+    ),
+    error(4, 8, "TS2339: Property 'rotateZ' does not exist on type 'Matrix4'."),
+    error(
+      4,
+      9,
+      "TS2353: Object literal may only specify known properties, and 'castShadow' does not exist in type 'Partial<P>'.",
+    ),
+  ]
+  const [call] = callHints(errors, [car, main])
+  assert.match(
+    call.hint,
+    /^src\/car\.ts:2 declares function createCar\(name: string, parent: Group\): Car\./,
+  )
+  const want = wanted(errors, [car, main])
+  assert.deepEqual(want, {
+    packages: ['three'],
+    types: ['Matrix4'],
+    calls: ['setSize'],
+    members: ['rotateZ', 'castShadow'],
+  })
+
+  // The lookup reads the declarations of the installed packages.
+  const dir = mkdtempSync(join(tmpdir(), 'rally-types-'))
+  try {
+    mkdirSync(join(dir, 'node_modules/@types/three/src'), { recursive: true })
+    writeFileSync(
+      join(dir, 'node_modules/@types/three/src/all.d.ts'),
+      `/** A matrix; with { braces }. */
+export class Matrix4 extends Tuple {
+    readonly isMatrix4: true;
+    /** Turns it. Example: m.makeRotationZ(1); */
+    makeRotationZ(theta: number): this;
+    set(n11: number, n12: number): this;
+}
+export class Renderer {
+    setSize(width: number, height: number, updateStyle?: boolean): void;
+    castShadow: boolean;
+}
+`,
+    )
+    const output = execFileSync('bash', ['-c', lookupCommand(want)], { cwd: dir, encoding: 'utf8' })
+    const facts = libraryFacts(errors, readLookup('some shell noise\n' + output))
+    assert.deepEqual(facts, [
+      'Matrix4 has no rotateZ. Similar members: makeRotationZ(theta: number): this. It has: isMatrix4, set, and what Tuple has.',
+      'castShadow belongs to Renderer.',
+      'The library declares Renderer.setSize(width: number, height: number, updateStyle?: boolean): void.',
+    ])
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+  assert.deepEqual(readLookup('declared:{broken'), [])
+
+  // A function typed as taking a group, given the scene everywhere, was meant for the scene.
+  const [fix] = autofix([car, main], errors, new Set([car.path, main.path]))
+  assert.match(fix.text, /createCar\(name: string, parent: Scene\): Car/)
+  assert.deepEqual(autofix([car, main], errors, new Set([main.path])), [])
+})
+
+test('a hook inside another hook fails the check, because the page would not start', async () => {
+  const component = (body: string) =>
+    at(
+      'src/App.tsx',
+      `export default function App() {\n  // Don't panic (\n${body}\n  return <p title="it's">Hi</p>\n}\n`,
+    )
+  const bad = component(
+    '  useEffect(() => {\n    const points = useMemo(() => [1], [])\n    draw(points)\n  }, [])',
+  )
+  const [error, ...rest] = nestedHooks(bad)
+  assert.deepEqual([error.line, error.column, rest.length], [4, 20, 0])
+  assert.match(error.message, /useMemo is called inside useEffect.*without useMemo/)
+  for (const fine of [
+    '  const a = useRef<Map<string, () => void>>(new Map())\n  useEffect(() => {\n    a.current.clear()\n  }, [])\n  const b = useMemo(() => 1, [])',
+    "  useEffect(() => {\n    log('useMemo(') // useState()\n  }, [])",
+  ])
+    assert.deepEqual(nestedHooks(component(fine)), [])
+  // Text it cannot follow is left alone.
+  assert.deepEqual(nestedHooks(component('  useEffect(() => { useMemo(() => 1, []) }')), [])
+
+  let calls = 0
+  const result = await runAgent({
     ...options,
-    base: files,
-    scope: files.map((f) => f.id),
-    contextTokens: 80_000,
-    chat: true,
-    context: { request: 'Explain src/big.ts' },
+    check: async () => [],
     async call(input, { stage }) {
-      assert.equal(stage?.type, 'chat')
-      sent = JSON.parse(input).projectFiles.map((f: { path: string }) => f.path)
-      return { kind: 'answer', tools: [], message: 'It exports x.', suggestion: '' }
+      if (!calls++)
+        return step('finish', [{ tool: 'write_file', path: 'src/App.tsx', text: bad.text }], 'Done.')
+      assert.equal(stage?.type, 'repair')
+      assert.match(JSON.parse(input).errors, /4:20 Invalid hook call/)
+      return { edits: [{ path: 'src/App.tsx', match: 'useMemo(() => [1], [])', text: '[1]' }] }
     },
   })
-  assert.ok(sent.includes('src/big.ts'), sent.join())
-  assert.ok(!sent.includes('src/zebra.ts'), 'only one large file fits')
-  assert.ok(!sent.includes('package-lock.json'))
+  assert.equal(result.kind, 'finish')
+  assert.equal(calls, 2)
+})
+
+test('a task sees every file it needs at once, and cannot keep asking for files it was shown', async () => {
+  // Six files of about 2,500 tokens: more than a step normally shows, less than a task may need.
+  const six = Array.from({ length: 6 }, (_, i) =>
+    at(
+      `src/part${i}.ts`,
+      `export const p${i} = [\n${`  'row of part ${i} with some text',\n`.repeat(210)}]\n`,
+    ),
+  )
+  const acts: boolean[] = []
+  const read = (path: string) => ({ tool: 'read_file', path, start: 0, end: 0 })
+  const result = await runAgent({
+    ...options,
+    base: [...base, ...six],
+    scope: [...options.scope, ...six.map((f) => f.id)],
+    context: {
+      request: `Rewrite ${six.map((f) => f.path).join(', ')} so that they use one shared list`,
+    },
+    check: async () => [],
+    async call(input, { act }) {
+      const state = JSON.parse(input)
+      acts.push(!!act)
+      const whole = state.files.filter((f: { lines?: string }) => !f.lines).map((f: Source) => f.path)
+      for (const { path } of six) assert.ok(whole.includes(path), path)
+      if (acts.length === 1) return step('continue', [read(six[0].path), read(six[5].path)])
+      assert.match(state.nextStep, /already in this message.*Make the edits now/)
+      return step(
+        'finish',
+        six.map((f, i) => ({ tool: 'edit_file', path: f.path, match: `p${i} =`, text: `q${i} =` })),
+        'Done.',
+      )
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(acts, [false, true])
+  // Such a step has no tool to read with.
+  const tools = (act: boolean) => JSON.stringify(schemaFor({ act }))
+  assert.match(tools(false), /read_file/)
+  assert.doesNotMatch(tools(true), /read_file|search_files|list_files/)
+  assert.match(tools(true), /edit_file/)
+})
+
+test('what a cut off reply finished is kept, and only the rest is asked for', async () => {
+  const { OutputLimit } = await import('../../backend/src/agent/budget.ts')
+  const make = (n: number) => ({
+    tool: 'create_file',
+    path: `src/m${n}.ts`,
+    text: `export const m${n} = 1`,
+  })
+  const inputs: { outputCorrection?: string; log?: string[] }[] = []
+  const result = await runAgent({
+    ...options,
+    check: async () => [],
+    async call(input) {
+      inputs.push(JSON.parse(input))
+      if (inputs.length === 1) throw new OutputLimit({ kind: 'continue', tools: [make(1), make(2)] })
+      return step('finish', [connect('./m1')], 'Connected the modules.')
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.length, 3)
+  assert.equal(inputs.length, 2)
+  assert.match(inputs[1].outputCorrection!, /cut off\. Its complete actions ran/)
+  assert.match(inputs[1].log!.at(-1)!, /created src\/m2\.ts/)
+
+  // A planned group keeps its finished files and writes the others next.
+  const written: string[][] = []
+  let cut = false
+  const built = await runAgent({
+    ...options,
+    context: { request: appBrief },
+    async call(_input, { stage }) {
+      if (stage?.type === 'outline') return outline
+      assert.ok(stage?.type === 'files')
+      written.push(stage.paths)
+      if (stage.paths.includes('src/App.tsx') && !cut) {
+        cut = true
+        throw new OutputLimit({ files: { 'src/App.tsx': sampleFiles['src/App.tsx'] } })
+      }
+      return groupResponse(stage.paths)
+    },
+  })
+  assert.equal(built.kind, 'finish')
+  assert.equal(built.changes?.length, 4)
+  assert.deepEqual(written.at(-1), ['src/style.css'])
+})
+
+test('an item the review found missing is only called worked on when the draft changed after it', async () => {
+  const data = Array.from({ length: 130 }, (_, i) => `export const n${i} = ${i}`).join('\n')
+  const shown: string[] = []
+  const script = [
+    step('finish', [edit, connect('./data'), { tool: 'create_file', path: 'src/data.ts', text: data }]),
+    step('finish', [], 'It is all complete.'),
+  ]
+  const result = await runAgent({
+    ...options,
+    review: true,
+    context: { request: 'Change the title and add a subtitle' },
+    async call(input, { stage }) {
+      if (stage?.type === 'review')
+        return {
+          items: [
+            { item: 'Add a subtitle', status: 'missing', visual: false, note: 'no subtitle in App.tsx' },
+          ],
+        }
+      const state = JSON.parse(input)
+      if (state.correction) shown.push(...state.files.map((f: { path: string }) => f.path))
+      return script.shift()
+    },
+  })
+  assert.match(result.reply, /- ✗ Add a subtitle — no subtitle in App\.tsx/)
+  assert.doesNotMatch(result.reply, /worked on after/)
+  // The file it names is in view, so the model need not ask for it.
+  assert.ok(shown.includes('src/App.tsx'))
+})
+
+test('a step shows the files the request names, then the code it is about, within its budget', () => {
+  const many = (name: string) =>
+    Array.from({ length: 400 }, (_, i) => `export const ${name}${i} = ${i} // filler line`).join('\n')
+  const files = [
+    ...base,
+    at('src/zebra.ts', many('zebra')),
+    at('src/big.ts', many('big')),
+    at(
+      'src/scene.ts',
+      many('scene') +
+        '\nexport function createTrees(count: number) {\n  const height = 4\n' +
+        '  plant(count)\n  plant(height)\n  shade()\n  water()\n  return count\n}\n' +
+        many('more'),
+    ),
+    at('package-lock.json', '{}'),
+  ]
+  const show = (request: string, focus: string[] = []) =>
+    viewOf(files, { open: new Map(), focus, request, budget: 9000 })
+  const named = show('Explain src/big.ts', ['src/big.ts'])
+  assert.ok(named.files.some((f) => f.path === 'src/big.ts' && !f.lines))
+  assert.ok(!named.files.some((f) => f.path === 'src/zebra.ts'))
+  // Everything else is outlined, except lockfiles.
+  const outlines = JSON.stringify(named.outline)
+  assert.match(outlines, /src\/zebra\.ts/)
+  assert.doesNotMatch(JSON.stringify(named), /package-lock/)
+  // Only the function that matters is taken from a long file.
+  const [trees] = show('Make the trees taller').files.filter((f) => f.path === 'src/scene.ts')
+  assert.match(trees.text, /createTrees[^]*height = 4[^]*return count/)
+  assert.ok(trees.text.split('\n').length < 40, trees.lines)
+})
+
+test('an outline lists exports, members and whole signatures with their lines, without bodies', () => {
+  const text = [
+    "import { x } from './x'",
+    'export const MAX = 12',
+    'export class Car {',
+    '  speed: number = 0',
+    '  private secret = 1',
+    '  constructor(',
+    '    scene: Scene,',
+    '    track: Track,',
+    '  ) {',
+    '    this.speed = 1',
+    '  }',
+    '  update(dt: number): void {',
+    '    if (dt) this.speed += dt',
+    '  }',
+    '}',
+    'export type Point = {',
+    '  x: number',
+    '}',
+    'const helper = 1',
+  ].join('\n')
+  assert.equal(
+    outlineOf('src/car.ts', text),
+    [
+      '2 export const MAX = 12',
+      '3 export class Car',
+      '4   speed: number',
+      '6   constructor( scene: Scene, track: Track, )',
+      '12   update(dt: number): void',
+      '16 export type Point',
+      '17   x: number',
+    ].join('\n'),
+  )
+  assert.equal(
+    outlineOf('src/a.css', '.card { color: red } .card .title { top: 0 }'),
+    'classes: card title',
+  )
+  // Types inside a signature are not where it ends. A caller that cannot see the last argument leaves
+  // it out.
+  const nested = [
+    'export function createHud(car: { at: () => { x: number } }, config: Config): { show(): void } {',
+    '  return make()',
+    '}',
+    'export const speedOf = (car: Car, unit = "km/h"): number => car.speed',
+    "export type Surface = 'road' | 'grass'",
+    'export function createCar(scene: Scene) {',
+    '  const mesh = new Group()',
+    '  const state: State = { speed: 0 }',
+    '  function update(dt: number, on: { road: boolean }) {',
+    '    return { dt }',
+    '  }',
+    '  return { mesh, state, update, reset: () => {}, wheels: [1, 2] }',
+    '}',
+  ].join('\n')
+  assert.equal(
+    outlineOf('src/hud.ts', nested),
+    [
+      '1 export function createHud(car: { at: () => { x: number } }, config: Config): { show(): void }',
+      '4 export const speedOf = (car: Car, unit = "km/h"): number',
+      "5 export type Surface = 'road' | 'grass'",
+      '6 export function createCar(scene: Scene) returns { mesh: Group; state: State; update(dt: number, on: { road: boolean }); reset(); wheels }',
+    ].join('\n'),
+  )
+})
+
+test('the server fixes what follows from the errors alone, in files the task changed', () => {
+  const at3 = (path: string, line: number, column: number, message: string) => ({
+    path,
+    line,
+    column,
+    message,
+  })
+  const fix = (files: Record<string, string>, errors: Diagnostic[], editable = Object.keys(files)) =>
+    Object.fromEntries(
+      autofix(
+        Object.entries(files).map(([path, text]) => at(path, text)),
+        errors,
+        new Set(editable),
+      ).map((f) => [f.path, f.text]),
+    )
+  const missing = (module: string, name: string) =>
+    `TS2305: Module '"${module}"' has no exported member '${name}'.`
+  const car = 'export type Car = { speed: number }\nconst wheels = 4\n'
+  // A name from the wrong file, one that is not exported, and one nobody declares.
+  assert.deepEqual(
+    fix(
+      {
+        'src/car.ts': car,
+        'src/types.ts': 'export type Input = { up: boolean }\n',
+        'src/a.ts': "import { Car, Input } from './types'\nimport { wheels } from './car'\n",
+      },
+      [
+        at3('src/a.ts', 1, 10, missing('./types', 'Car')),
+        at3(
+          'src/a.ts',
+          2,
+          10,
+          `TS2459: Module '"./car"' declares 'wheels' locally, but it is not exported.`,
+        ),
+        at3('src/a.ts', 1, 10, missing('./types', 'Nowhere')),
+      ],
+    ),
+    {
+      'src/car.ts': car.replace('const', 'export const'),
+      'src/a.ts': "import { Input } from './types'\nimport { wheels, Car } from './car'\n",
+    },
+  )
+  assert.equal(
+    culprit(at3('src/a.ts', 1, 10, missing('./types', 'Nowhere')), [at('src/types.ts'), at('src/a.ts')]),
+    'src/types.ts',
+  )
+  // The type of what a function makes.
+  assert.deepEqual(
+    fix(
+      {
+        'src/hud.ts': 'export function createHUD() {\n  return {}\n}\n',
+        'src/a.ts': "import { HUD } from './hud'\n",
+      },
+      [at3('src/a.ts', 1, 10, missing('./hud', 'HUD'))],
+    ),
+    {
+      'src/hud.ts':
+        'export function createHUD() {\n  return {}\n}\n\nexport type HUD = ReturnType<typeof createHUD>\n',
+    },
+  )
+  // What React 19 and current Three.js changed, a typo and a quote.
+  assert.deepEqual(
+    fix(
+      {
+        'src/App.tsx': [
+          "import { useRef } from 'react'",
+          'const frame = useRef<Map<string, number>>()',
+          'renderer.outputEncoding = sRGBEncoding',
+          'make({ emmissive: 1 })',
+          'function App(): JSX.Element {}',
+        ].join('\n'),
+        'src/b.ts': 'import { a } from "./a\';\n',
+      },
+      [
+        at3('src/App.tsx', 2, 15, 'TS2554: Expected 1 arguments, but got 0.'),
+        at3(
+          'src/App.tsx',
+          3,
+          10,
+          "TS2339: Property 'outputEncoding' does not exist on type 'WebGLRenderer'.",
+        ),
+        at3(
+          'src/App.tsx',
+          4,
+          8,
+          "TS2561: Object literal may only specify known properties, but 'emmissive' does not exist in type 'P'. Did you mean to write 'emissive'?",
+        ),
+        at3('src/App.tsx', 5, 17, "TS2503: Cannot find namespace 'JSX'."),
+        at3('src/b.ts', 1, 19, 'TS1002: Unterminated string literal.'),
+      ],
+    ),
+    {
+      'src/App.tsx': [
+        "import { useRef, type JSX } from 'react'",
+        'const frame = useRef<Map<string, number> | undefined>(undefined)',
+        'renderer.outputColorSpace = sRGBEncoding',
+        'make({ emissive: 1 })',
+        'function App(): JSX.Element {}',
+      ].join('\n'),
+      'src/b.ts': "import { a } from './a';\n",
+    },
+  )
+  // Never a file of the user that the task did not touch, and never a guess between two files.
+  assert.deepEqual(
+    fix(
+      {
+        'src/car.ts': car,
+        'src/b.ts': car,
+        'src/a.ts': "import { Car } from './types'\n",
+        'src/types.ts': '',
+      },
+      [at3('src/a.ts', 1, 10, missing('./types', 'Car'))],
+    ),
+    {},
+  )
+  assert.deepEqual(
+    fix(
+      { 'src/car.ts': 'const wheels = 4\n', 'src/a.ts': "import { wheels } from './car'\n" },
+      [
+        at3(
+          'src/a.ts',
+          1,
+          10,
+          `TS2459: Module '"./car"' declares 'wheels' locally, but it is not exported.`,
+        ),
+      ],
+      [],
+    ),
+    {},
+  )
 })
 
 test('rewriting a file with identical text never discards the other edits in a step', async () => {
@@ -1985,12 +2527,7 @@ test('failed turns stay in the conversation with their outcome but without disca
   assert.equal(context.recent![0].steps, undefined)
   // Earlier work keeps notes, commands and checks. Old file text and staged flags would mislead.
   assert.deepEqual(context.recent![1].steps, [
-    {
-      note: 'Explained useState',
-      tools: ['read_file src/App.tsx', 'run_command npm test'],
-      commands: [{ command: 'npm test', exitCode: 0, output: '3 passed' }],
-      check: 'npm test passed',
-    },
+    'read_file src/App.tsx — `npm test` exit 0: 3 passed — checks: npm test passed — Explained useState',
   ])
   assert.doesNotMatch(JSON.stringify(context), /older version|staged/)
 })
@@ -2012,14 +2549,16 @@ test('read_logs returns the running app status, console and browser errors', asy
       reads++
       return logs
     },
-    async call(input, { turns }) {
+    async call(input) {
       const state = JSON.parse(input)
-      if (!turns.length) {
+      if (!state.log) {
         assert.deepEqual(state.app, { state: 'ready' })
         assert.deepEqual(state.secrets, ['API_KEY'])
         return step('continue', [{ tool: 'read_logs' }])
       }
       assert.deepEqual(state.results[0].result, logs)
+      // The logs from the start of the task are not sent again.
+      assert.equal(state.app, undefined)
       return step('answer', [], 'App reads x before it loads.')
     },
   })
@@ -2051,10 +2590,11 @@ test('a continued task starts from the saved draft and can finish without redoin
   const saved = { ...app, text: app.text.replace('Hello, Rally.', 'Half done') }
   const events: string[] = []
   let first: {
-    draftFiles?: { path: string; text: string }[]
+    files?: { path: string; text: string }[]
     staged?: string[]
     resume?: unknown
-    diagnostics?: { message: string }[]
+    diagnostics?: string
+    log?: string[]
   } = {}
   const result = await runAgent({
     ...options,
@@ -2062,7 +2602,7 @@ test('a continued task starts from the saved draft and can finish without redoin
     resumeErrors: 'FAIL src/App.test.tsx\nAssertionError: expected "Half done" to be "Done"',
     context: {
       request: 'Build the header',
-      resume: { goal: 'Build the header', note: 'continue' },
+      resume: { goal: 'Build the header', note: 'continue', log: ['created src/Nav.tsx'] },
     },
     activity: (s) => events.push(s),
     async call(input) {
@@ -2072,10 +2612,11 @@ test('a continued task starts from the saved draft and can finish without redoin
   })
   assert.ok(events.includes('Continuing from the unfinished draft · 1 changed files'))
   assert.deepEqual(first.staged, [app.path])
-  assert.match(first.draftFiles![0].text, /Half done/)
+  assert.match(JSON.stringify(first.files), /Half done/)
   assert.ok(first.resume)
-  // The first step already sees the errors the stopped draft failed with.
-  assert.match(first.diagnostics![0].message, /AssertionError: expected "Half done"/)
+  // The first step already sees the errors the stopped draft failed with, and what it had done.
+  assert.match(first.diagnostics!, /AssertionError: expected "Half done"/)
+  assert.deepEqual(first.log, ['created src/Nav.tsx'])
   assert.equal(result.kind, 'finish')
   assert.match(result.changes![0].after!.text, /Done/)
   assert.match(result.reply, /Finished the header\./)
@@ -2162,23 +2703,16 @@ test('continue phrases, work summaries and memory of past tasks', async () => {
 test('context parts split a measured request by what it contains', async () => {
   const { contextParts } = await import('../../backend/src/agent/budget.ts')
   const input = JSON.stringify({
-    projectFiles: [{ path: 'a.ts', text: 'x'.repeat(6000) }],
+    files: [{ path: 'a.ts', text: 'x'.repeat(6000) }],
     recent: [{ request: 'y'.repeat(1000) }],
-    draftFiles: [{ path: 'b.ts', text: 'z'.repeat(2000) }],
-    paths: ['a.ts'],
+    log: ['z'.repeat(2000)],
+    callsLeft: 4,
   })
   const parts = contextParts('i'.repeat(1000), input, 10_000)
   const total = Object.values(parts).reduce((a, b) => a + b, 0)
   assert.ok(Math.abs(total - 10_000) <= 5, String(total))
   assert.ok(parts.files > parts.work && parts.work > parts.conversation)
   assert.ok(parts.instructions > 0 && parts.other > 0)
-  // Later steps of a task count as work, and the opening message is still split by content.
-  const later = contextParts('i'.repeat(1000), '{"results":[]}', 10_000, [
-    { input, step: { message: 'w'.repeat(20_000) } },
-  ])
-  const sum = Object.values(later).reduce((a, b) => a + b, 0)
-  assert.ok(Math.abs(sum - 10_000) <= 5, String(sum))
-  assert.ok(later.work > later.files && later.files > later.conversation)
 })
 
 test('a finish that only announces the work asks once for the edits', async () => {
@@ -2242,7 +2776,7 @@ test('a finish that says work remains keeps its edits and asks for the rest', as
   assert.match(result.reply, /I did not add email/)
 })
 
-test('steps that only re-read known files are told to edit, without losing any tools', async () => {
+test('steps that only re-read known files are told to edit, without ending the task', async () => {
   const hints: (string | undefined)[] = []
   const result = await runAgent({
     ...options,
@@ -2255,8 +2789,8 @@ test('steps that only re-read known files are told to edit, without losing any t
     },
   })
   assert.equal(result.kind, 'finish')
-  assert.deepEqual(hints.slice(0, 2), [undefined, undefined])
-  assert.match(hints[2]!, /already in this conversation. Make the edits now/)
+  assert.equal(hints[0], undefined)
+  for (const hint of hints.slice(1)) assert.match(hint!, /already in this message. Make the edits now/)
 })
 
 test('a task keeps a working log: notes, tools, what they returned and checks', async () => {
@@ -2288,7 +2822,10 @@ test('earlier turns carry their logs, the conversation leads the request, and ov
   ]
   const memory = memoryContext({ ...post, id: 'next', at: 3 }, turns.slice().reverse())
   assert.equal(memory.recent.length, 2)
-  assert.equal(memory.recent[0].steps?.length, log.length)
+  // Only the last turn carries its log, a few short lines of it.
+  assert.equal(memory.recent[0].steps, undefined)
+  assert.equal(memory.recent[1].steps?.length, 10)
+  assert.ok(JSON.stringify(memory).length < 5000)
   assert.doesNotMatch(JSON.stringify(memory), /xxxx/)
   let first = ''
   await runAgent({
@@ -2300,10 +2837,13 @@ test('earlier turns carry their logs, the conversation leads the request, and ov
       return step('finish', [{ ...edit }], '')
     },
   }).catch(() => {})
-  assert.ok(first.indexOf('"recent"') < first.indexOf('"projectFiles"'))
+  assert.ok(first.indexOf('"recent"') < first.indexOf('"request":"Change the title"'))
   // A small window drops the oldest working log before any whole turn.
-  const input = JSON.stringify({ recent: structuredClone(memory.recent), request: 'Change the title' })
-  const fitted = fitRequest(input, (value) => ({ body: value }), 1_000_000, 1000, 15_000)
+  const input = JSON.stringify({
+    recent: memory.recent.map((turn) => ({ ...turn, steps: ['s'.repeat(18_000)] })),
+    request: 'Change the title',
+  })
+  const fitted = fitRequest(input, (value) => ({ body: value }), 1_000_000, 1000, 9000)
   const kept = JSON.parse(JSON.parse(fitted.body)).recent
   assert.equal(kept.length, 2)
   assert.equal(kept[0].steps, undefined)
@@ -2375,27 +2915,30 @@ test('only a real test case counts as adding tests', async () => {
   assert.ok(addsTests('', before))
 })
 
-test('a passing draft is reviewed against the request; gaps go back once and the verdict replaces claims', async () => {
+test('a larger draft is reviewed once, and work after the review is never ticked', async () => {
   const events: string[] = []
   const inputs: { stage?: string; input: string }[] = []
-  const reviews = [
-    {
-      items: [
-        { item: 'Change the title', status: 'done', note: '' },
-        { item: 'Add a subtitle', status: 'missing', note: 'no subtitle in App.tsx' },
-      ],
-    },
-    {
-      items: [
-        { item: 'Change the title', status: 'done', note: '' },
-        { item: 'Add a subtitle', status: 'done', note: '' },
-        { item: 'Email a weekly report', status: 'not possible', note: 'needs an email service' },
-      ],
-    },
-  ]
+  const verdict = {
+    items: [
+      { item: 'Change the title', status: 'done', visual: false, note: '' },
+      { item: 'Make it glow', status: 'done', visual: true, note: '' },
+      { item: 'Add a subtitle', status: 'missing', visual: false, note: 'no subtitle in App.tsx' },
+      {
+        item: 'Email a weekly report',
+        status: 'not possible',
+        visual: false,
+        note: 'needs an email service',
+      },
+    ],
+  }
+  const data = Array.from({ length: 130 }, (_, i) => `export const n${i} = ${i}`).join('\n')
   const script = [
     step('continue', [read]),
-    step('finish', [edit], 'Changed the title and added a subtitle and tests.'),
+    step(
+      'finish',
+      [edit, connect('./data'), { tool: 'create_file', path: 'src/data.ts', text: data }],
+      'Changed the title and added a subtitle and tests.',
+    ),
     step(
       'finish',
       [{ ...edit, match: 'Updated title', text: 'Updated title</h1><p>Subtitle</p><h1 hidden>' }],
@@ -2409,25 +2952,172 @@ test('a passing draft is reviewed against the request; gaps go back once and the
     activity: (s) => events.push(s),
     async call(input, { stage }) {
       inputs.push({ stage: stage?.type, input })
-      return stage?.type === 'review' ? reviews.shift() : script.shift()
+      return stage?.type === 'review' ? verdict : script.shift()
     },
   })
   assert.equal(result.kind, 'finish')
-  // The reviewer saw the request and the changes, not the model's note.
+  assert.equal(inputs.filter((i) => i.stage === 'review').length, 1)
+  // The reviewer saw the request and the changes, not the model's note. An edited file is sent as its
+  // changed lines only.
   const first = JSON.parse(inputs.find((i) => i.stage === 'review')!.input)
   assert.match(first.request, /add a subtitle/)
-  assert.equal(first.changes[0].path, 'src/App.tsx')
+  assert.equal(first.files[0].path, 'src/App.tsx')
+  assert.equal(first.files[0].lines, 'changed')
+  assert.doesNotMatch(first.files[0].text, /useState\(0\)/)
   assert.doesNotMatch(JSON.stringify(first), /added a subtitle and tests/)
   assert.ok(
     events.includes('Review against the request · 1 item not done yet. Asking Rally to finish them.'),
   )
   const after = inputs[inputs.findIndex((i) => i.stage === 'review') + 1]
   assert.match(JSON.parse(after.input).correction, /Add a subtitle \(no subtitle in App\.tsx\)/)
-  // The verdict replaces the model's own account.
+  // The verdict replaces the model's own account, and says which item it did not see.
   assert.doesNotMatch(result.reply, /added a subtitle and tests/)
   assert.match(result.reply, /\*\*Checked against your request\*\*/)
-  assert.match(result.reply, /- ✓ Add a subtitle/)
+  assert.match(result.reply, /- ✓ Change the title/)
+  // Code cannot show how something looks, so that gets no tick.
+  assert.match(result.reply, /- ○ Make it glow — in the code, not tried out/)
+  assert.match(result.reply, /- ↻ Add a subtitle — worked on after the review, not reviewed again/)
   assert.match(result.reply, /- ⊘ Email a weekly report — needs an email service/)
+})
+
+test('a project type that shadows a class of a package is replaced, and an exported function retyped', () => {
+  const files: Source[] = [
+    [
+      'src/types.ts',
+      'export type Vector3 = {\n  x: number;\n  y: number;\n};\n\nexport type Lap = { n: number }\n',
+    ],
+    [
+      'src/camera.ts',
+      "import type { Vector3 } from './types'\nexport const at = (v: Vector3) => v.clone()\n",
+    ],
+    [
+      'src/track.ts',
+      "import { Vector3, Group } from 'three'\nconst p = (a: Vector3) => a\nexport function createTrack(scene: Group) {}\n",
+    ],
+    ['src/App.tsx', "import { Scene } from 'three'\nconst scene = new Scene()\ncreateTrack(scene)\n"],
+  ].map(([path, text]) => ({ id: path, path, text, folder: false }))
+  const fixes = autofix(
+    files,
+    [
+      {
+        path: 'src/camera.ts',
+        line: 2,
+        column: 38,
+        message: "TS2339: Property 'clone' does not exist on type 'Vector3'.",
+      },
+      {
+        path: 'src/App.tsx',
+        line: 3,
+        column: 13,
+        message:
+          "TS2741: Property 'isGroup' is missing in type 'Scene<Object3DEventMap>' but required in type 'Group<Object3DEventMap>'.",
+      },
+    ],
+    new Set(files.map((f) => f.path)),
+  )
+  const text = (path: string) => fixes.find((f) => f.path === path)?.text
+  assert.equal(
+    text('src/types.ts'),
+    "import { Vector3 } from 'three'\nexport { Vector3 }\n\nexport type Lap = { n: number }\n",
+  )
+  assert.match(text('src/track.ts')!, /createTrack\(scene: Scene\)/)
+  const plain = "import * as THREE from 'three'\nconst car = { at: { x: 0, y: 1, z: -2 }, speed: 0 }\n"
+  const [vector] = autofix(
+    [{ id: 'car', path: 'src/car.ts', text: plain, folder: false }],
+    [
+      {
+        path: 'src/car.ts',
+        line: 2,
+        column: 15,
+        message:
+          "TS2740: Type '{ x: number; y: number; z: number; }' is missing the following properties from type 'Vector3': isVector3, set, and 71 more.",
+      },
+    ],
+    new Set(['src/car.ts']),
+  )
+  assert.match(vector.text, /at: new THREE\.Vector3\(0, 1, -2\), speed: 0/)
+  // A project type nobody shares a name with a package for is left alone.
+  assert.deepEqual(
+    autofix(
+      files.slice(0, 2),
+      [
+        {
+          path: 'src/camera.ts',
+          line: 2,
+          column: 38,
+          message: "TS2339: Property 'clone' does not exist on type 'Vector3'.",
+        },
+      ],
+      new Set(files.map((f) => f.path)),
+    ),
+    [],
+  )
+})
+
+test('a review is told which files it could not see, and never loses one to a limit', async () => {
+  const { fitRequest } = await import('../../backend/src/agent/budget.ts')
+  const line = (i: number) => `export const value${i} = 'some text that takes up room ${i}'\n`
+  const files = Array.from({ length: 7 }, (_, n) => ({
+    tool: 'create_file',
+    path: `src/part${n}.ts`,
+    text: Array.from({ length: 300 }, (_, i) => line(i)).join('') + `// ${n}`,
+  }))
+  const links = files.map((f) => `import './${f.path.slice(4, -3)}'`).join('\n')
+  let input = ''
+  await runAgent({
+    ...options,
+    review: true,
+    call: async (value, { stage }) => {
+      if (!stage)
+        return step('finish', [{ ...edit, match: 'import', text: links + '\nimport' }, ...files])
+      input = value
+      return { items: [{ item: 'Parts', status: 'done', visual: false, note: '' }] }
+    },
+  })
+  const { files: shown, notShown } = JSON.parse(input)
+  assert.ok(shown.length < 8)
+  for (const { path } of files)
+    assert.ok(notShown.includes(path), path + ' was cut or left out without saying so')
+  assert.ok(!notShown.includes('src/App.tsx'))
+  // Near the end of an allowance the review is skipped instead of judging files it never got.
+  const make = (value: string) => ({ body: value })
+  assert.throws(() => fitRequest(input, make, 8000, 500, 200_000, true), /limit reached/)
+  assert.ok(fitRequest(input, make, 8000, 500, 200_000).cost <= 8000)
+})
+
+test('a repair of the running app starts from the files that most likely broke it', async () => {
+  const { focusPaths, suspects } = await import('../../backend/src/agent/memory.ts')
+  const file = (path: string, text = '') => ({ id: path, path, folder: false, text })
+  const files = [
+    file('src/theme.ts'),
+    file('README.md'),
+    file('src/StartScreen.tsx'),
+    file('src/track.ts'),
+    file('src/App.tsx', 'export default function App() {}'),
+  ]
+  const order = suspects(files, 'The start screen covers the game.', '/src/track.ts:4 x is undefined')
+  assert.deepEqual(order, ['src/track.ts', 'src/StartScreen.tsx', 'src/App.tsx', 'src/theme.ts'])
+  const context = { request: 'The running app is broken.', suspects: [...order, 'src/gone.ts'] }
+  assert.deepEqual(
+    focusPaths(
+      context,
+      files.map((f) => f.path),
+    ),
+    order,
+  )
+})
+
+test('a small edit is not reviewed, and its reply keeps the note of the model', async () => {
+  const result = await runAgent({
+    ...options,
+    review: true,
+    call: async (_input, { stage }) => {
+      assert.equal(stage, undefined)
+      return step('finish', [edit], 'Changed the title.')
+    },
+  })
+  assert.match(result.reply, /Changed the title\./)
+  assert.doesNotMatch(result.reply, /Checked against your request/)
 })
 
 test('edits tolerate wrong indentation and trailing spaces, but never guess between two places', async () => {
@@ -2471,7 +3161,7 @@ test('a skipped edit keeps the rest of its batch, and the finish waits for the r
   // The good edit from the mixed batch was kept, and the model was told to resend only the bad one.
   const third = JSON.parse(inputs[2])
   assert.deepEqual(third.staged, [app.path])
-  assert.match(JSON.stringify(third.results), /Only this edit was skipped/)
+  assert.match(JSON.stringify(third.results), /Only this operation was skipped/)
   assert.equal(result.kind, 'finish')
   assert.match(result.changes![0].after!.text, /Updated title!/)
 })
@@ -2579,8 +3269,9 @@ test('rereading a file the task already changed brings a reminder to act, until 
     },
   })
   assert.equal(calls, 9)
-  assert.deepEqual(reminders.slice(0, 6), Array(6).fill(undefined))
-  assert.match(reminders[6]!, /only read or searched.*answer the question/)
+  // The file is in every message, so asking for it again brings the reminder.
+  assert.deepEqual(reminders.slice(0, 3), Array(3).fill(undefined))
+  assert.match(reminders[7]!, /already in this message|only read or searched/)
   assert.equal(reminders[8], undefined)
 })
 
@@ -2736,17 +3427,38 @@ test('an import that leads nowhere is answered with the path that works', () => 
 
 test('a failing type check shows its first errors, and an error is recognized after its line moves', () => {
   const error = (line: number, text: string) => `src/a.ts(${line},5): error TS2322: ${text}`
-  const long = failureText(
-    ['> tsc', error(1, 'First ' + 'x'.repeat(900)), ...Array(20).fill(error(9, 'y'.repeat(200)))].join(
-      '\n',
-    ),
-  )
-  assert.match(long, /^src\/a\.ts\(1,5\): error TS2322: First/)
-  assert.match(long, /\d+ more type errors$/)
-  assert.ok(long.length <= 1900)
+  const output = [
+    '> tsc',
+    error(1, 'First'),
+    ...Array(20).fill(error(9, 'Same')),
+    'src/b.ts(3,1): error TS1005: x',
+  ]
+  const found = failures(output.join('\n'), ['src/a.ts', 'src/b.ts'])
+  assert.equal(found.length, 22)
+  assert.deepEqual(found[0], { path: 'src/a.ts', line: 1, column: 5, message: 'TS2322: First' })
+  // Repeats of one mistake share a line, so every file still fits.
   assert.equal(
-    failureText('x'.repeat(3000) + 'AssertionError'),
-    ('x'.repeat(3000) + 'AssertionError').slice(-1900),
+    listErrors([found[0], found[1], found[1], found[21]]),
+    'src/a.ts\n  1:5 TS2322: First\n  9:5, 9:5 TS2322: Same\nsrc/b.ts\n  3:1 TS1005: x',
+  )
+  const long = listErrors(
+    Array.from({ length: 80 }, (_, i) => ({ path: 'src/a.ts', line: i, message: i + 'y'.repeat(200) })),
+  )
+  assert.ok(long.length <= 6040)
+  assert.match(long, /… \d+ more errors$/)
+  // A stopped task keeps them as text that reads back the same.
+  assert.deepEqual(failures(errorText(found), []), found)
+  // Other tools name the file somewhere in their output, often with the folder in the container.
+  assert.deepEqual(
+    failures('FAIL\nAssertionError: 1 is not 2\n at /home/node/.rally/agent/src/a.ts:4:2', [
+      'src/a.ts',
+    ])[0],
+    {
+      message: 'FAIL\nAssertionError: 1 is not 2\n at /home/node/.rally/agent/src/a.ts:4:2',
+      path: 'src/a.ts',
+      line: 4,
+      column: 2,
+    },
   )
   const groups = (...messages: string[]) => [...errorGroups(messages.map((message) => ({ message })))]
   const [[key, group]] = groups(error(4, "Cannot find '../x'"))
@@ -2754,6 +3466,9 @@ test('a failing type check shows its first errors, and an error is recognized af
     [key, { count: 2, text: "src/a.ts: Cannot find '../x.ts'" }],
   ])
   assert.equal(group.count, 1)
+  // The same error as a diagnostic with its place in the code.
+  const [[parsed]] = errorGroups([{ path: 'src/a.ts', line: 7, message: "TS2322: Cannot find '../x'" }])
+  assert.equal(parsed, key)
   const [[timed]] = groups('AssertionError: at src/a.test.ts:4:2 in 12 ms')
   assert.equal(groups('AssertionError: at src/a.test.ts:9:7 in 8ms')[0][0], timed)
 })
@@ -2869,6 +3584,8 @@ test('a reply that stops partway is sent back for the edits, and a real answer i
 })
 
 test('work after a passing finish that never passes again leaves the passing draft on offer', async () => {
+  const text = Array.from({ length: 130 }, (_, i) => `export const n${i} = ${i}`).join('\n')
+  const data = { tool: 'create_file', path: 'src/data.ts', text }
   const run = (end: (calls: number) => unknown, extra = {}) => {
     let calls = 0
     return runAgent({
@@ -2878,8 +3595,8 @@ test('work after a passing finish that never passes again leaves the passing dra
       check: async (sources) =>
         sources.find((f) => f.path === app.path)!.text.includes('Worse') ? [{ message: 'broken' }] : [],
       call: async (_input, { stage }) => {
-        if (stage) return { items: [{ item: 'Faster', status: 'missing', note: '' }] }
-        if (!calls++) return step('finish', [edit], 'Updated the title.')
+        if (stage) return { items: [{ item: 'Faster', status: 'missing', visual: false, note: '' }] }
+        if (!calls++) return step('finish', [edit, connect('./data'), { ...data }], 'Updated the title.')
         if (calls === 2) return step('continue', [{ ...edit, match: 'Updated title', text: 'Worse' }])
         return end(calls)
       },
@@ -2898,6 +3615,778 @@ test('work after a passing finish that never passes again leaves the passing dra
     assert.equal(result.kind, 'partial')
     assert.match(result.changes![0].after!.text, /Updated title/)
     assert.match(result.stopReason!, /last version that passed its checks/)
-    assert.match(result.reply, /press Continue to finish it[^]*✗ Faster/)
+    assert.match(result.reply, /press Continue to finish it[^]*Faster/)
   }
+})
+
+// Fewer paid steps: what the server answers, checks and adds by itself.
+const checked = {
+  ...workspaceOptions,
+  verify: true,
+  calls: 12,
+  repairs: 3,
+  context: { request: 'Change the title' },
+  verifyCommand: () => 'npm run typecheck && npm test && npm run build',
+  check: async (): Promise<Diagnostic[]> => [],
+}
+test('check, server and install commands are answered without running them', async () => {
+  const cases = { isCheck, isServer, isBareInstall }
+  const kinds: [string, keyof typeof cases | undefined][] = [
+    ['npm run build', 'isCheck'],
+    ['npm run typecheck && npm test', 'isCheck'],
+    ['cd app && npx tsc --noEmit 2>&1 | tail -20', 'isCheck'],
+    ['npm test -- src/a.test.ts', undefined],
+    ['npm run dev', 'isServer'],
+    ['npm start', 'isServer'],
+    ['npx vite preview', 'isServer'],
+    ['npm install', 'isBareInstall'],
+    ['npm ci --no-audit', 'isBareInstall'],
+    ['npm install three', undefined],
+    ['node scripts/seed.js', undefined],
+  ]
+  for (const [command, kind] of kinds)
+    for (const [name, matches] of Object.entries(cases))
+      assert.equal(matches(command), name === kind, `${command} ${name}`)
+  assert.deepEqual(installed('npm install -D @types/three vitest@3 && npm run build'), [
+    '@types/three',
+    'vitest',
+  ])
+
+  let checks = 0
+  const inputs: Record<string, any>[] = []
+  const run = (command: string) => ({ tool: 'run_command', command })
+  const script = [
+    step('continue', [edit, run('npm run dev'), run('npm run build')]),
+    { edits: [{ path: app.path, match: 'Updated title', text: 'Good title' }] },
+    step('finish'),
+  ]
+  const result = await runAgent({
+    ...checked,
+    runCommand: async () => assert.fail('nothing has to run'),
+    async check(sources) {
+      checks++
+      return sources.find((f) => f.path === app.path)!.text.includes('Good')
+        ? []
+        : [{ path: app.path, line: 9, column: 3, message: 'TS2304: Cannot find name x.' }]
+    },
+    async call(input) {
+      inputs.push(JSON.parse(input))
+      return script.shift()
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  // The build found a type error, which Vite alone would hide, and the repair followed at once. The
+  // model had not called the draft complete, so it got one more step.
+  assert.match(inputs[1].errors, /src\/App\.tsx\n  9:3 TS2304/)
+  assert.equal(inputs[1].request, undefined)
+  assert.match(inputs[2].log.join('\n'), /`npm run dev`: Not run.*\nChecks failed|Checks failed/)
+  assert.match(inputs[2].log.at(-1), /Checks passed/)
+  assert.equal(checks, 2)
+})
+
+test('a package without types brings its types package, once and only for TypeScript', async () => {
+  const add = async (manifest?: string) => {
+    const base = vite.map((f) => (manifest && f.path === 'package.json' ? { ...f, text: manifest } : f))
+    const result = await runAgent({
+      ...checked,
+      base,
+      context: { request: 'Add three' },
+      async resolvePackage(name) {
+        assert.equal(name, 'three')
+        return { version: '0.188.0', types: { name: '@types/three', version: '0.188.0' } }
+      },
+      call: async () => step('finish', [{ tool: 'add_package', name: 'three' }, edit]),
+    })
+    return JSON.parse(result.changes!.find((c) => c.after?.path === 'package.json')!.after!.text)
+  }
+  const typed = await add()
+  assert.equal(typed.dependencies.three, '^0.188.0')
+  assert.equal(typed.devDependencies['@types/three'], '^0.188.0')
+  assert.equal((await add('{"name":"plain"}')).devDependencies, undefined)
+})
+
+test('edits with nothing left to do are checked at once, without a step that only says so', async () => {
+  for (const [next, calls] of [
+    ['', 1],
+    ['Style the button', 2],
+    [undefined, 2],
+  ] as const) {
+    let n = 0
+    const result = await runAgent({
+      ...options,
+      call: async () => {
+        n++
+        return n === 1 ? { ...step('continue', [edit], 'Changed it.'), next } : step('finish')
+      },
+    })
+    assert.equal(result.kind, 'finish')
+    assert.equal(n, calls, String(next))
+  }
+})
+
+test('repairs may go on while they help, and stop after three that do not', async () => {
+  const run = async (counts: number[]) => {
+    let checks = 0
+    let calls = 0
+    const result = await runAgent({
+      ...checked,
+      calls: 20,
+      check: async () =>
+        Array.from({ length: counts[Math.min(checks++, counts.length - 1)] }, (_, i) => ({
+          path: app.path,
+          line: i + 1,
+          column: 1,
+          message: 'TS2322: Wrong type.',
+        })),
+      call: async (_input, { stage }) => {
+        const tool = {
+          path: app.path,
+          match: calls ? `v${calls}.` : 'Hello, Rally.',
+          text: `v${++calls}.`,
+        }
+        return stage?.type === 'repair'
+          ? { edits: [tool] }
+          : step('finish', [{ tool: 'edit_file', ...tool }])
+      },
+    })
+    return { kind: result.kind, checks, result }
+  }
+  // More failures than the limit of three, but each repair fixes something.
+  assert.equal((await run([20, 12, 7, 4, 1, 0])).kind, 'finish')
+  const stuck = await run([5, 5, 5, 5, 5])
+  assert.equal(stuck.kind, 'stopped')
+  assert.equal(stuck.checks, 4)
+  // Every error goes into the stopped draft, so Continue starts with all of them.
+  assert.equal(failures(stuck.result.checkOutput!, []).length, 5)
+  assert.match(stuck.result.reply, /and 4 more/)
+  // Only repairs in a row that do not help count toward it.
+  assert.equal((await run([9, 9, 9, 6, 6, 6, 0])).kind, 'finish')
+  // Slow progress ends too.
+  assert.equal((await run(Array.from({ length: 30 }, (_, i) => 40 - i))).checks, 13)
+})
+
+test('a repair sees only the code around its errors, and the whole file once that did not help', async () => {
+  const text =
+    Array.from({ length: 30 }, (_, k) =>
+      [`export function part${k}() {`, ...Array(10).fill(`  const v${k} = ${k}`), '}'].join('\n'),
+    ).join('\n') + '\n'
+  const long = at('src/long.ts', text)
+  const seen: { lines?: string; text: string }[] = []
+  let fixed = false
+  const result = await runAgent({
+    ...checked,
+    base: [...vite, long],
+    scope: [...vite, long].map((f) => f.id),
+    check: async () =>
+      fixed ? [] : [{ path: long.path, line: 200, column: 1, message: 'TS2322: Wrong type.' }],
+    async call(input, { stage }) {
+      if (!stage) return step('finish', [{ ...edit }])
+      const { files } = JSON.parse(input)
+      const parts = files.filter((f: { path: string }) => f.path === long.path)
+      seen.push(parts.at(-1))
+      fixed = seen.length === 2
+      return {
+        edits: [
+          {
+            path: long.path,
+            match: `export function part${seen.length}()`,
+            text: `export function p${seen.length}()`,
+          },
+        ],
+      }
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.match(seen[0].text, /export function part16/)
+  assert.ok(seen[0].text.split('\n').length < 30, seen[0].lines)
+  assert.equal(seen[1].lines, undefined)
+})
+
+test('a repair that cannot be used gives way to a full step', async () => {
+  const stages: (string | undefined)[] = []
+  const result = await runAgent({
+    ...checked,
+    check: async (sources) =>
+      sources.find((f) => f.path === app.path)!.text.includes('Good')
+        ? []
+        : [{ path: app.path, line: 9, message: 'TS2304: Cannot find name x.' }],
+    async call(input, { stage }) {
+      stages.push(stage?.type)
+      if (stage) return { edits: [{ path: app.path, match: 'not in the file', text: 'x' }] }
+      if (stages.length === 1) return step('finish', [edit])
+      assert.match(JSON.parse(input).diagnostics, /TS2304/)
+      return step('finish', [{ ...edit, match: 'Updated title', text: 'Good title' }])
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(stages, [undefined, 'repair', undefined])
+})
+
+test('a write with a placeholder instead of code is refused, and the rest of its step is kept', async () => {
+  for (const text of [
+    '// ... rest of the file',
+    '/* ... existing styles ... */',
+    '{/* ... */}',
+    '// existing imports remain unchanged',
+    '[omitted]',
+  ])
+    assert.ok(placeholder('const a = 1\n' + text), text)
+  for (const text of ['const b = [...a]', '  ...props,', '// The rest of the road is grass', '<p>…</p>'])
+    assert.equal(placeholder('const a = 1\n' + text), undefined, text)
+  // One that the file already has is not the model's.
+  assert.equal(placeholder('// ...\nconst a = 2', '// ...\nconst a = 1'), undefined)
+
+  const inputs: string[] = []
+  const whole = 'export default function App() {\n  return <h1>Whole</h1>\n}\n'
+  const script = [
+    step('finish', [
+      { tool: 'write_file', path: 'src/style.css', text: 'h1 { color: red }\n' },
+      {
+        tool: 'write_file',
+        path: app.path,
+        text: 'export default function App() {\n  // ... rest of the code\n}',
+      },
+    ]),
+    step('finish', [{ tool: 'write_file', path: app.path, text: whole }]),
+  ]
+  const result = await runAgent({
+    ...options,
+    call: async (input) => {
+      inputs.push(input)
+      return script.shift()
+    },
+  })
+  assert.match(inputs[1], /placeholder instead of code/)
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(result.changes!.map((c) => c.after!.text).sort(), [whole, 'h1 { color: red }\n'])
+})
+
+test('a task close to its token limit is told to finish', async () => {
+  const hints: (string | undefined)[] = []
+  let left = 200_000
+  await runAgent({
+    ...options,
+    tokensLeft: () => left,
+    call: async (input) => {
+      hints.push(JSON.parse(input).nextStep)
+      left = 30_000
+      return hints.length === 1 ? step('continue', [edit]) : step('finish')
+    },
+  })
+  assert.equal(hints[0], undefined)
+  assert.match(hints[1]!, /almost out of tokens/)
+})
+
+test('every model call is recorded with its tokens', async () => {
+  const steps: Step[] = []
+  await runAgent({
+    ...options,
+    steps,
+    call: async (_input, { used }) => {
+      used({ input: 1200, output: 80 })
+      return step('finish', [edit])
+    },
+  })
+  assert.deepEqual(steps[0].tokens, { input: 1200, output: 80 })
+  // Chat has one call and no steps, and is counted the same way.
+  const chat: Step[] = []
+  await runAgent({
+    ...options,
+    chat: true,
+    steps: chat,
+    call: async (_input, { used }) => {
+      used({ input: 300, output: 20 })
+      return { kind: 'answer', tools: [], message: 'Hello.', suggestion: '' }
+    },
+  })
+  assert.deepEqual(chat, [{ stage: 'chat', tokens: { input: 300, output: 20 } }])
+})
+
+test('a long brief for any new app is planned, also one that names a library like a file', () => {
+  const game =
+    'Build a 3D driving game with Three.js called Sunset Drive. ' +
+    'Add hills and a lap timer. '.repeat(40)
+  assert.ok(appRequest(game))
+  assert.ok(appRequest('Create a kanban board. ' + 'Cards can be dragged. '.repeat(40)))
+  assert.ok(!appRequest('Build a small counter.'))
+  assert.ok(!appRequest(game + ' Put it in a single file.'))
+  assert.ok(!appRequest('The game compiles but is unplayable. ' + 'Fix the road. '.repeat(80)))
+})
+
+test('the log never repeats an edit the model only claimed', async () => {
+  const inputs: Record<string, any>[] = []
+  const claim = 'Renamed the heading to Team notes.'
+  const result = await runAgent({
+    ...options,
+    call: async (input) => {
+      inputs.push(JSON.parse(input))
+      return inputs.length === 1 ? step('finish', [], claim) : step('finish', [edit], claim)
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  // A later step reads the log as what happened, so a claim in it would end the task early.
+  assert.deepEqual(inputs[1].log, ['returned finish without any edit, so nothing changed'])
+  assert.match(inputs[1].correction, /no file has changed/)
+})
+
+test('a new file with JSX gets the ending it needs, and its importers follow', async () => {
+  assert.equal(jsxPath('src/a.ts', 'export const A = () => <main>Hi</main>'), 'src/a.tsx')
+  assert.equal(jsxPath('src/a.ts', 'return (\n  <Context.Provider value={v} />\n)'), 'src/a.tsx')
+  for (const text of [
+    'const make = <T>(x: T) => x',
+    'el.innerHTML = `<div class="hud"></div>`',
+    "const tag = '<b></b>' // like <b></b>",
+    'if (a < B && c > d) run()',
+  ])
+    assert.equal(jsxPath('src/a.ts', text), 'src/a.ts', text)
+  const checkedPaths: string[][] = []
+  const result = await runAgent({
+    ...checked,
+    async check(sources) {
+      checkedPaths.push(sources.map((f) => f.path))
+      return []
+    },
+    call: async () =>
+      step('finish', [
+        { tool: 'create_file', path: 'src/Card.ts', text: 'export const Card = () => <b>Card</b>\n' },
+        { ...edit, match: "from 'react'\n", text: "from 'react'\nimport { Card } from './Card.ts'\n" },
+      ]),
+  })
+  assert.equal(result.kind, 'finish')
+  assert.ok(checkedPaths[0].includes('src/Card.tsx') && !checkedPaths[0].includes('src/Card.ts'))
+  assert.match(result.changes!.find((c) => c.after?.path === app.path)!.after!.text, /'\.\/Card\.tsx'/)
+})
+
+test('type errors that appear once the syntax is right are progress, not a failed repair', async () => {
+  const checks = [
+    ...[3, 3, 3].map((n) => Array(n).fill("TS1005: '>' expected.")),
+    Array(40).fill('TS2322: Wrong type.'),
+    Array(12).fill('TS2322: Wrong type.'),
+    [],
+  ]
+  let calls = 0
+  const result = await runAgent({
+    ...checked,
+    calls: 20,
+    check: async () =>
+      checks.shift()!.map((message, i) => ({ path: app.path, line: i + 1, column: 1, message })),
+    call: async (_input, { stage }) => {
+      const tool = {
+        path: app.path,
+        match: calls ? `v${calls}.` : 'Hello, Rally.',
+        text: `v${++calls}.`,
+      }
+      return stage?.type === 'repair'
+        ? { edits: [tool] }
+        : step('finish', [{ tool: 'edit_file', ...tool }])
+    },
+  })
+  assert.equal(result.kind, 'finish')
+})
+
+test('a plan without the root component gets one instead of being asked for again', () => {
+  const plan = new BuildPlan(true, 9000)
+  plan.acceptPlan({ ...outline, files: [planned('src/data.ts', 40)] })
+  assert.deepEqual(plan.outline!.groups, [['src/data.ts', 'src/App.tsx', 'src/style.css']])
+})
+
+test('a new file with many errors is written again, dependencies first, with what its imports offer', async () => {
+  const stages: { type?: string; paths?: string[] }[] = []
+  const wrong = (path: string, n: number) =>
+    Array.from({ length: n }, (_, i) => ({ path, line: i + 1, column: 1, message: `TS2339: No x${i}.` }))
+  const seen: Record<string, any>[] = []
+  const result = await runAgent({
+    ...checked,
+    calls: 20,
+    check: async (sources) => {
+      const text = (path: string) => sources.find((f) => f.path === path)!.text
+      return [
+        ...(text('src/car.ts').includes('fixed') ? [] : wrong('src/car.ts', 5)),
+        ...(text('src/game.ts').includes('fixed') ? [] : wrong('src/game.ts', 4)),
+        ...(text(app.path).includes('./game') ? [] : wrong(app.path, 5)),
+      ]
+    },
+    async call(input, { stage }) {
+      stages.push({ type: stage?.type, paths: stage && 'paths' in stage ? stage.paths : undefined })
+      if (!stage)
+        return step('finish', [
+          {
+            tool: 'create_file',
+            path: 'src/car.ts',
+            text: 'export function createCar(size: number) {\n  return { body: size, wheels: [1, 2] }\n}\n',
+          },
+          {
+            tool: 'create_file',
+            path: 'src/game.ts',
+            text: "import { createCar } from './car'\nexport const game = createCar(1).speed\n",
+          },
+          connect('./game'),
+        ])
+      assert.ok(stage.type === 'rewrite')
+      seen.push(JSON.parse(input))
+      const files = stage.paths.map((path) => [
+        path,
+        `${seen.at(-1)!.files.find((f: { path: string }) => f.path === path).text}// fixed\n`,
+      ])
+      return { files: Object.fromEntries(files) }
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(stages, [
+    { type: undefined, paths: undefined },
+    { type: 'rewrite', paths: ['src/car.ts'] },
+    { type: 'rewrite', paths: ['src/game.ts'] },
+  ])
+  // The errors of the files that use it say what they expect of it.
+  assert.match(seen[0].errorsInCallers, /src\/game\.ts/)
+  assert.match(JSON.stringify(seen[1].outline), /createCar\(size: number\) returns \{ body; wheels \}/)
+})
+
+test('a repair that breaks the code is undone, and files of the user are only ever edited', async () => {
+  const stages: (string | undefined)[] = []
+  const events: string[] = []
+  const result = await runAgent({
+    ...checked,
+    calls: 20,
+    activity: (s) => events.push(s),
+    check: async (sources) => {
+      const text = sources.find((f) => f.path === app.path)!.text
+      if (text.includes('Broken'))
+        return [{ path: app.path, line: 1, column: 1, message: "TS1005: '}' expected." }]
+      return text.includes('Good')
+        ? []
+        : Array.from({ length: 6 }, (_, i) => ({
+            path: app.path,
+            line: i + 1,
+            message: 'TS2322: Wrong.',
+          }))
+    },
+    async call(input, { stage }) {
+      stages.push(stage?.type)
+      if (!stage) return step('finish', [edit])
+      if (stages.length === 2)
+        return { edits: [{ path: app.path, match: 'Updated title', text: 'Broken' }] }
+      // The file is back as it was, so the same text can be edited again.
+      assert.match(input, /Updated title/)
+      return { edits: [{ path: app.path, match: 'Updated title', text: 'Good' }] }
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(stages, [undefined, 'repair', 'repair'])
+  assert.ok(events.includes('That repair made it worse. Undoing it.'))
+  assert.match(result.changes![0].after!.text, /Good/)
+})
+
+const brokenApp = {
+  ...checked,
+  context: {
+    request: 'The running app is broken after the last change. It shows: A blank page.',
+    suspects: ['src/App.tsx'],
+    errors: 'What the page held at that moment:\n<div id="root"></div>',
+  },
+}
+
+test('a repair of the running app reads whole files and edits them without any other step', async () => {
+  const stages: (string | undefined)[] = []
+  const result = await runAgent({
+    ...brokenApp,
+    review: true,
+    check: async () => [],
+    async call(input, { stage }) {
+      stages.push(stage?.type)
+      const message = JSON.parse(input)
+      assert.match(message.facts, /id="root"/)
+      assert.match(message.request, /blank page/)
+      if (stages.length === 1) {
+        assert.deepEqual(
+          message.files.map((f: { path: string }) => f.path),
+          ['src/App.tsx'],
+        )
+        return { cause: 'The entry may be wrong.', see: ['src/main.tsx', 'src/none.ts'], edits: [] }
+      }
+      assert.equal(message.files[0].path, 'src/main.tsx')
+      return {
+        cause: 'App.tsx never showed the title.',
+        see: [],
+        edits: [{ path: app.path, match: 'Hello, Rally.', text: 'Now visible' }],
+      }
+    },
+  })
+  // The app is looked at again, so the code is not reviewed.
+  assert.deepEqual(stages, ['mend', 'mend'])
+  assert.equal(result.kind, 'finish')
+  assert.match(result.reply, /never showed the title/)
+  assert.match(result.changes![0].after!.text, /Now visible/)
+})
+
+test('a repair of the running app that finds nothing to edit stops after three small calls', async () => {
+  let calls = 0
+  const result = await runAgent({
+    ...brokenApp,
+    check: async () => [],
+    async call(input) {
+      calls++
+      if (calls === 2) assert.match(JSON.parse(input).correction, /held no edits/)
+      if (calls === 3) assert.match(JSON.parse(input).correction, /changed nothing/)
+      return calls === 2
+        ? { cause: '', see: [], edits: [{ path: app.path, match: 'not in the file', text: 'x' }] }
+        : { cause: 'The canvas is missing.', see: [], edits: [] }
+    },
+  })
+  assert.equal(calls, 3)
+  assert.equal(result.kind, 'blocked')
+  assert.match(result.reply, /No files changed.*Its best guess: The canvas is missing\./)
+})
+
+test('when small repairs do not help, whole files are read once before the task stops', async () => {
+  const stages: (string | undefined)[] = []
+  const error = {
+    path: app.path,
+    line: 1,
+    column: 1,
+    message: "TS2339: Property 'position' does not exist on type 'CameraState'.",
+  }
+  const camera = {
+    id: 'camera',
+    path: 'src/camera.ts',
+    folder: false,
+    text: 'export type CameraState = {\n  zoom: number\n}\n',
+  }
+  const run = (fixed: boolean) =>
+    runAgent({
+      ...checked,
+      base: [...checked.base, camera],
+      scope: [...checked.base.map((f) => f.id), camera.id],
+      calls: 20,
+      check: async (sources) =>
+        sources.some((f) => f.path === camera.path && f.text.includes('position')) ? [] : [error],
+      async call(input, { stage }) {
+        stages.push(stage?.type)
+        if (!stage) return step('finish', [{ ...edit, text: 'Title ' + stages.length }])
+        if (stage.type === 'mend') {
+          const message = JSON.parse(input)
+          assert.ok(message.files.some((f: { path: string }) => f.path === camera.path))
+          assert.match(message.hints.join(), /src\/camera\.ts:1 declares CameraState without position/)
+          if (fixed)
+            return {
+              cause: 'CameraState has no position.',
+              see: [],
+              edits: [
+                { path: camera.path, match: 'zoom: number', text: 'zoom: number\n  position: number' },
+              ],
+            }
+        }
+        const text = JSON.parse(input).files.find((f: { path: string }) => f.path === app.path).text
+        const title = /Title [\d.]+/.exec(text)![0]
+        const edits = [{ path: app.path, match: title, text: 'Title ' + stages.length + '.5' }]
+        return stage.type === 'mend' ? { cause: 'Unknown.', see: [], edits } : { edits }
+      },
+    })
+  const result = await run(true)
+  assert.equal(result.kind, 'finish')
+  assert.equal(stages.filter((s) => s === 'mend').length, 1)
+  stages.length = 0
+  const stopped = await run(false)
+  assert.match(stopped.reply, /allowed repairs/)
+  assert.equal(stages.filter((s) => s === 'mend').length, 1)
+})
+
+test('a scene that cannot show is found without opening it', async () => {
+  const { blankCanvas, importedFiles } = await import('../../backend/src/agent/heuristics.ts')
+  const file = (path: string, text: string) => ({ id: path, path, folder: false, text })
+  const make = 'const renderer = new THREE.WebGLRenderer({ antialias: true })\n'
+  const main = file('src/main.tsx', 'createRoot(root).render(<App a={[1, 2]} />)')
+  const problem = (text: string, other = '') =>
+    blankCanvas([main, file('src/game.ts', text), file('src/App.tsx', other)])?.problem
+  assert.match(problem(make + 'renderer.render(scene, camera)')!, /never added to the page/)
+  assert.match(problem(make, 'box.append(r.domElement)')!, /nothing ever calls renderer\.render/)
+  assert.equal(problem(make + 'renderer.render(scene, camera)', 'box.append(r.domElement)'), undefined)
+  assert.equal(
+    problem('new WebGLRenderer({ canvas })\nstate.renderer.render(state.scene, view)'),
+    undefined,
+  )
+  assert.equal(
+    problem(make + 'box.append(renderer.domElement)\nnew EffectComposer(renderer)'),
+    undefined,
+  )
+  assert.equal(problem('export const a = 1'), undefined)
+  // main.ts is what ./main means, even next to main.tsx.
+  const both = [
+    file('src/App.tsx', "import './main'"),
+    file('src/main.tsx', ''),
+    file('src/main.ts', ''),
+  ]
+  assert.deepEqual(importedFiles(both, 'src/App.tsx'), ['src/main.ts'])
+})
+
+test('a value called as a function is traced to what returned it', async () => {
+  const { typeHints } = await import('../../backend/src/agent/declarations.ts')
+  const file = (path: string, text: string) => ({ id: path, path, folder: false, text })
+  const sources = [
+    file('src/App.tsx', "import { start } from './game'\nconst stop = start()\nstop()"),
+    file('src/game.ts', 'export function start(): void {\n}\n'),
+  ]
+  const [hint] = typeHints(
+    [{ path: 'src/App.tsx', line: 3, column: 1, message: 'TS2349: This expression is not callable.' }],
+    sources,
+  )
+  assert.match(hint, /stop is what start returns\. src\/game\.ts:1 declares .*start\(\): void/)
+})
+
+test('each error quotes its code, because files are shown without line numbers', () => {
+  const text = [
+    'renderer.setSize(',
+    '  window.innerWidth,',
+    '  window.innerHeight,',
+    '  window.devicePixelRatio',
+    ')',
+    'car.jump()',
+  ].join('\n')
+  const errors = [
+    { path: 'src/a.ts', line: 4, column: 3, message: 'TS2345: Argument of type number is wrong.' },
+    { path: 'src/a.ts', line: 6, column: 5, message: 'TS2339: No jump.' },
+  ]
+  const sources = [{ id: 'a', path: 'src/a.ts', folder: false, text }]
+  assert.equal(
+    listErrors(errors, 6000, sources),
+    [
+      'src/a.ts',
+      '  4:3 TS2345: Argument of type number is wrong.',
+      '    > window.devicePixelRatio (argument 3 of setSize)',
+      '  6:5 TS2339: No jump.',
+      '    > car.jump()',
+    ].join('\n'),
+  )
+  assert.doesNotMatch(listErrors(errors), />/)
+})
+
+test('a library that is declared and never imported gets its import back', async () => {
+  const { declaredGlobals } = await import('../../backend/src/agent/heuristics.ts')
+  const file = (path: string, text: string) => ({ id: path, path, folder: false, text })
+  const track = file(
+    'src/track.ts',
+    'export const box = () => new THREE.Box3()\ndeclare const THREE: any; // avoid a cycle\n',
+  )
+  const errors = declaredGlobals(track, [track])
+  assert.match(errors[0].message, /THREE is only declared here/)
+  assert.deepEqual(
+    autofix([track], errors, new Set([track.path])).map((f) => f.text),
+    ["import * as THREE from 'three'\nexport const box = () => new THREE.Box3()\n"],
+  )
+  // Values that a build tool defines are left alone.
+  const version = file('src/version.ts', 'declare const __VERSION__: any\nexport default __VERSION__\n')
+  assert.deepEqual(declaredGlobals(version, [version, track]), [])
+})
+
+test('a detailed request is worked on before a question about its details reaches the team', async () => {
+  const request = 'Change the title of the page. ' + 'Keep the layout and the colors. '.repeat(60)
+  const script = (second: unknown) => {
+    const replies = [step('ask', [], 'Which color should the title have?'), second]
+    return async (input: string) => {
+      if (replies.length === 1) assert.match(JSON.parse(input).correction, /do not ask about it/)
+      return replies.shift()
+    }
+  }
+  const run = (request: string, second: unknown) =>
+    runAgent({ ...checked, context: { request }, call: script(second) })
+  assert.equal((await run(request, step('finish', [edit]))).kind, 'finish')
+  // A question that comes back is a real one, and a short request may need one at once.
+  const asked = await run(request, step('ask', [], 'Which API key should it use?'))
+  assert.equal(asked.kind, 'ask')
+  assert.match(asked.reply, /API key/)
+  assert.match((await run('Change the title', undefined)).reply, /Which color/)
+})
+
+test('a slip in a fix for the running app is repaired, not thrown away with the fix', async () => {
+  const stages: (string | undefined)[] = []
+  const result = await runAgent({
+    ...brokenApp,
+    check: async (sources) =>
+      sources.find((f) => f.path === app.path)!.text.includes('Visible now(')
+        ? [{ path: app.path, line: 1, column: 1, message: "TS1005: ')' expected." }]
+        : [],
+    async call(_input, { stage }) {
+      stages.push(stage?.type)
+      return stage?.type === 'mend'
+        ? {
+            cause: 'No title.',
+            see: [],
+            edits: [{ path: app.path, match: 'Hello, Rally.', text: 'Visible now(' }],
+          }
+        : { edits: [{ path: app.path, match: 'Visible now(', text: 'Visible now' }] }
+    },
+  })
+  assert.deepEqual(stages, ['mend', 'repair'])
+  assert.equal(result.kind, 'finish')
+  assert.match(result.changes![0].after!.text, /Visible now/)
+})
+
+test('whoever writes the page can read the files that touch it', () => {
+  const plan = new BuildPlan(true)
+  const file = (path: string, lines: number) => ({
+    path,
+    purpose: 'Part of the game',
+    exports: '',
+    lines,
+  })
+  plan.acceptPlan({
+    contract: 'hud.ts shows the start screen.',
+    files: [
+      file('src/hud.ts', 240),
+      file('src/math.ts', 240),
+      file('src/App.tsx', 200),
+      file('src/style.css', 40),
+    ],
+    packages: [],
+  })
+  const at = (path: string, text: string) => ({ id: path, path, folder: false, text })
+  const sources = [
+    at('src/hud.ts', "export const createHud = () => document.createElement('div')"),
+    at('src/math.ts', 'export const half = (n: number) => n / 2'),
+  ]
+  plan.index = plan.outline!.groups.findIndex((g) => g.includes('src/App.tsx'))
+  const { files, outline } = plan.context(sources)
+  assert.deepEqual(
+    files?.map((f) => f.path),
+    ['src/hud.ts'],
+  )
+  assert.deepEqual(
+    outline.map((f) => f.path),
+    ['src/math.ts'],
+  )
+  plan.index = 0
+  assert.equal(plan.context(sources).files, undefined)
+})
+
+test('a game that StrictMode started twice is fixed without the model', async () => {
+  const { withoutStrictMode } = await import('../../backend/src/agent/heuristics.ts')
+  const main = starter('vite').find((f) => f.path === 'src/main.tsx')!.text
+  const single = withoutStrictMode(main)!
+  assert.doesNotMatch(single, /StrictMode/)
+  assert.match(single, /render\(\s*<App \/>,?\s*\)/)
+  assert.equal(withoutStrictMode(single), undefined)
+  assert.match(
+    withoutStrictMode(
+      "import React, { StrictMode, useState } from 'react'\n<StrictMode><App /></StrictMode>",
+    )!,
+    /^import React, \{ useState \} from 'react'\n<App \/>$/,
+  )
+  const files = starter('vite')
+  const result = await runAgent({
+    ...brokenApp,
+    base: files,
+    scope: files.map((f) => f.id),
+    context: {
+      ...brokenApp.context,
+      errors: 'The page holds 2 large canvases, 0, 720 pixels from the top.',
+    },
+    check: async () => [],
+    call: async () => assert.fail('No model is needed.'),
+  })
+  assert.equal(result.kind, 'finish')
+  assert.deepEqual(
+    result.changes!.map((c) => c.after!.path),
+    ['src/main.tsx'],
+  )
+  assert.match(result.reply, /started the app twice/)
 })

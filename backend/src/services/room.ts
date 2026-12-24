@@ -125,7 +125,9 @@ type Extra = (session: ClientSession) => Promise<unknown>
 export class Room {
   docs = new Map<string, Live>()
   peers = new Map<string, Peer>()
-  jobs = new Map<string, { user: string; abort: AbortController; post: Post }>()
+  // Running tasks by post. looking marks one whose changes are applied, while Rally checks the app. It
+  // gives way to the person's next message.
+  jobs = new Map<string, { user: string; abort: AbortController; post: Post; looking?: boolean }>()
   tail: Promise<unknown> = Promise.resolve()
   deleted = false
   touched = Date.now()

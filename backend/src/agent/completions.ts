@@ -1,41 +1,25 @@
 import { z } from 'zod'
-import { BadReply, OutputLimit, type Turn } from './budget.ts'
-import { callTool, follow, parse, stepTool, type Callbacks, type StepInput } from './step.ts'
+import { BadReply, OutputLimit } from './budget.ts'
+import {
+  callTool,
+  finishedParts,
+  follow,
+  parse,
+  stepTool,
+  type Callbacks,
+  type StepInput,
+} from './step.ts'
 
 // The Chat Completions format. Every step is a tool call, answers included: Bedrock does not hold
 // these models to a JSON response format.
-
-function conversation(turns: Turn[], input: string) {
-  let call: string | undefined
-  const message = (content: string) =>
-    call ? { role: 'tool', tool_call_id: call, content } : { role: 'user', content }
-  const messages: unknown[] = []
-  for (const [i, turn] of turns.entries()) {
-    messages.push(message(turn.input))
-    // Mistral accepts only IDs of nine letters and digits.
-    call = 'step' + String(i).padStart(5, '0')
-    messages.push({
-      role: 'assistant',
-      content: null,
-      tool_calls: [
-        {
-          id: call,
-          type: 'function',
-          function: { name: stepTool, arguments: JSON.stringify(turn.step) },
-        },
-      ],
-    })
-  }
-  return [...messages, message(input)]
-}
 
 export function completionsBody({
   model,
   instructions,
   input,
+  images,
   maxTokens,
   schema,
-  turns,
   effort = 'low',
 }: StepInput) {
   return {
@@ -45,7 +29,18 @@ export function completionsBody({
     max_tokens: maxTokens,
     // GPT-OSS always reasons first. Its jobs here are small.
     ...(model.startsWith('openai.gpt-oss') ? { reasoning_effort: effort } : {}),
-    messages: [{ role: 'system', content: instructions + callTool }, ...conversation(turns, input)],
+    messages: [
+      { role: 'system', content: instructions + callTool },
+      {
+        role: 'user',
+        content: images
+          ? [
+              { type: 'text', text: input },
+              ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+            ]
+          : input,
+      },
+    ],
     tools: [
       {
         type: 'function',
@@ -118,7 +113,7 @@ export function readCompletions(cb: Callbacks) {
       }
     },
     end() {
-      if (finish === 'length') throw new OutputLimit()
+      if (finish === 'length') throw new OutputLimit(finishedParts(step.json))
       if (!finish) throw new BadReply('it stopped before it was complete')
       if (!step.json) throw new BadReply('it did not contain a step')
       return step.json
