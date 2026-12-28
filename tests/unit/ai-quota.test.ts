@@ -12,7 +12,7 @@ Object.assign(process.env, {
   MONGODB_URI: 'mongodb://127.0.0.1:27017',
   BEDROCK_API_KEY: 'test',
   BEDROCK_REGION: 'ap-south-1',
-  AI_MODELS: 'qwen3-coder-next,devstral-2',
+  AI_MODELS: 'minimax-m2.5,glm-5',
   AI_USER_REQUESTS: '40',
   AI_USER_TOKENS: '500000',
   AI_GLOBAL_TOKENS: '5000000',
@@ -234,13 +234,13 @@ test('the account exemption bypasses only its personal limits and preserves usag
   assert.equal(fetch.mock.callCount(), 1)
   assert.equal(settle.mock.callCount(), 1)
   assert.deepEqual(settle.mock.calls[0].arguments[0], {
-    _id: { $in: ['1970-01-01:operator', '1970-01-01:acme:model:qwen3-coder-next', '1970-01-01:global'] },
+    _id: { $in: ['1970-01-01:operator', '1970-01-01:acme:model:minimax-m2.5', '1970-01-01:global'] },
   })
   assert.match((await tryAccount('request-capped')).reply, /Your daily AI request limit/)
   assert.match((await tryAccount('token-capped')).reply, /Your daily AI allowance/)
   // The exemption does not lift a model's own limit or the shared one.
   modelSpent = 1_000_000
-  assert.match((await tryAccount('operator')).reply, /Your company's daily limit for Qwen3 Coder Next/)
+  assert.match((await tryAccount('operator')).reply, /Your company's daily limit for MiniMax M2.5/)
   modelSpent = 0
   sharedSpent = 5_000_000
   assert.match((await tryAccount('operator')).reply, /The shared daily AI allowance/)
@@ -308,7 +308,7 @@ test('a company running out of one model keeps the others, and other companies k
     aiAllowanceExempt: id === 'operator',
   }))
   const day = '2026-12-24:'
-  const rows = new Map<string, number>([[day + 'acme:model:qwen3-coder-next', 980_000]])
+  const rows = new Map<string, number>([[day + 'acme:model:glm-5', 980_000]])
   t.mock.method(
     usage,
     'findOneAndUpdate',
@@ -328,46 +328,43 @@ test('a company running out of one model keeps the others, and other companies k
     toArray: async () =>
       _id.$in.flatMap((id) => (rows.has(id) ? [{ _id: id, tokens: rows.get(id), requests: 1 }] : [])),
   }))
+  await assert.rejects(reserve('one', 'glm-5', 50_000, true), (e: Error & { remaining?: number }) => {
+    assert.match(e.message, /Your company's daily limit for GLM 5 has 20,000 tokens left/)
+    return e.remaining === 20_000
+  })
+  rows.set(day + 'acme:model:minimax-m2.5', 980_000)
   await assert.rejects(
-    reserve('one', 'qwen3-coder-next', 50_000, true),
-    (e: Error & { remaining?: number }) => {
-      assert.match(e.message, /Your company's daily limit for Qwen3 Coder Next has 20,000 tokens left/)
-      return e.remaining === 20_000
-    },
-  )
-  rows.set(day + 'acme:model:glm-5', 980_000)
-  await assert.rejects(
-    reserve('one', 'glm-5', 50_000, true),
-    /Your company's daily limit for GLM 5 has 20,000 tokens left/,
+    reserve('one', 'minimax-m2.5', 50_000, true),
+    /Your company's daily limit for MiniMax M2.5 has 20,000 tokens left/,
   )
   // A real transaction undoes the refused reservation.
   rows.clear()
-  rows.set(day + 'acme:model:qwen3-coder-next', 980_000)
+  rows.set(day + 'acme:model:glm-5', 980_000)
   // Another company has a full limit of its own.
-  const other = await reserve('other', 'qwen3-coder-next', 50_000, true)
-  assert.equal(
-    (await dailyUsage({ id: 'other', name: 'Other' })).models['qwen3-coder-next'].used,
-    50_000,
-  )
+  const other = await reserve('other', 'glm-5', 50_000, true)
+  assert.equal((await dailyUsage({ id: 'other', name: 'Other' })).models['glm-5'].used, 50_000)
   await other(0)
-  const settle = await reserve('one', 'devstral-2', 50_000, true)
+  const settle = await reserve('one', 'minimax-m2.5', 50_000, true)
   await settle(12_000)
   const one = await dailyUsage({ id: 'one', name: 'One' })
   assert.deepEqual(one, {
     resets: Date.parse('2026-12-25T00:00:00Z'),
     you: { used: 12_000, cap: 500_000 },
     shared: { used: 12_000, cap: 5_000_000 },
-    models: { 'qwen3-coder-next': { used: 980_000, cap: 1_000_000 } },
+    models: {
+      'minimax-m2.5': { used: 12_000, cap: 1_000_000 },
+      'glm-5': { used: 980_000, cap: 1_000_000 },
+    },
   })
   assert.equal((await dailyUsage({ id: 'operator', name: 'Operator' })).you, undefined)
-  // The composer's view: Qwen is used up, Devstral is fine, and yesterday's numbers expire.
+  // The composer's view: GLM is used up, MiniMax is fine, and yesterday's numbers expire.
   const states = (model: string, now = Date.now()) =>
     dailyLimits(one, model, now).map(({ scope, state }) => scope + ' ' + state)
-  assert.deepEqual(states('qwen3-coder-next'), ['company reached', 'you fine', 'shared fine'])
-  assert.deepEqual(states('devstral-2'), ['you fine', 'shared fine'])
-  assert.deepEqual(states('qwen3-coder-next', one.resets), [])
+  assert.deepEqual(states('glm-5'), ['company reached', 'you fine', 'shared fine'])
+  assert.deepEqual(states('minimax-m2.5'), ['you fine', 'company fine', 'shared fine'])
+  assert.deepEqual(states('glm-5', one.resets), [])
   one.you!.used = 400_000
-  assert.equal(states('devstral-2')[0], 'you close')
+  assert.equal(states('minimax-m2.5')[0], 'you close')
 })
 
 test('a message that carries on from a stopped draft resumes it, with its own instructions', async (t) => {

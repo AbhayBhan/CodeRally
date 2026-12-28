@@ -13,7 +13,7 @@ const origin = z
       (s.startsWith('https://') || ['localhost', '127.0.0.1'].includes(new URL(s).hostname)),
   )
 const secret = z.string().min(1)
-// Token counts by model, such as qwen3-coder-next=100000. A mistyped name or number is an error.
+// Token counts by model, such as minimax-m2.5=100000. A mistyped name or number is an error.
 const byModel = (fallback: string) =>
   z
     .string()

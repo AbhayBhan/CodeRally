@@ -2,10 +2,11 @@
 const names: Record<string, string> = {
   'minimax-m2.5': 'MiniMax M2.5',
   'glm-5': 'GLM 5',
+  'qwen3-vl': 'Qwen3-VL',
+  // No longer offered. Older replies still show which model wrote them.
   'qwen3-coder-next': 'Qwen3 Coder Next',
   'qwen3-coder-30b': 'Qwen3 Coder 30B',
   'devstral-2': 'Mistral Devstral 2',
-  'qwen3-vl': 'Qwen3-VL',
 }
 export const modelLabel = (model: string) => names[model] ?? model
 

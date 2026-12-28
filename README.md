@@ -123,11 +123,8 @@ Every model runs on Amazon Bedrock with one API key. Owners and editors pick one
 | --- | --- | --- | --- |
 | `minimax-m2.5` | `minimax.minimax-m2.5` | $0.36 / $1.44 | 1M tokens |
 | `glm-5` | `zai.glm-5` | $1.20 / $3.84 | 1M tokens |
-| `qwen3-coder-next` | `qwen.qwen3-coder-next` | $0.60 / $1.44 | 1M tokens |
-| `qwen3-coder-30b` | `qwen.qwen3-coder-30b-a3b-instruct` | $0.18 / $0.71 | |
-| `devstral-2` | `mistral.devstral-2-123b` | $0.48 / $2.40 | |
 
-**Company limits.** `companyTokens` in `backend/src/agent/models.ts` lists the models that each company can use for only so many tokens a day. Add a model there to limit it. The other models count only toward the daily limits for each person and the whole server.
+**Company limits.** `companyTokens` in `backend/src/agent/models.ts` lists the models that each company can use for only so many tokens a day. Add a model there to limit it. A model that is not listed counts only toward the daily limits for each person and the whole server.
 
 **Vision model.** `qwen3-vl` (`qwen.qwen3-vl-235b-a22b-instruct`, $0.62 / $3.13) looks at pictures of the running app, and nobody can choose it in chat. One look is two short calls, about 3,000 tokens or $0.004. The first call describes the pictures without knowing the request, because a model that knows it tends to see what was asked for. The second compares that description with the request. The server's Bedrock key needs access to this model. Without it, replies say the app was not checked.
 
@@ -149,7 +146,7 @@ The choice applies to the next AI message and is remembered per account in this 
 | `AI_MODELS` | Comma-separated models to offer, by default every model in the [Models](#models) table. The first is the default. |
 | `AI_USER_REQUESTS`, `AI_USER_TOKENS` | Daily limits for each person: 40 requests and 2,000,000 tokens. |
 | `AI_GLOBAL_TOKENS` | Daily token limit for the whole server, 5,000,000 by default. All daily limits reset at 00:00 UTC and count input, cached input and output alike. Operators can set `aiAllowanceExempt: true` on a single account document to lift its personal limits. The model and server limits still apply to it. |
-| `AI_OUTPUT_TOKENS` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. The Qwen3 Coder models return at most 16,000 and MiniMax M2.5 at most 8,000. |
+| `AI_OUTPUT_TOKENS` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. MiniMax M2.5 returns at most 8,000. |
 | `AI_CONCURRENCY`, `AI_PAUSED` | Simultaneous tasks across the server and an operator pause switch. Restart after changing environment settings. |
 | `AI_REQUEST_GAP_MS` | Defaults to 500 ms between the end of one model response and the next request to the same model. Each model serves one request at a time, including retries. A longer wait after a rate limit takes precedence. Set to 0 to disable the extra pause. |
 | `AI_TASK_CALLS`, `AI_TASK_TOOLS`, `AI_TASK_SECONDS` | Defaults of 40 model steps, 120 tool operations and 900 seconds per task, enough to build a small app from a template. HTTP 429 responses are retried after the wait Bedrock names, or after 5 seconds growing to a minute, up to eight times per task, while the task has time left. |
@@ -209,7 +206,7 @@ E2E_CONTINUE=continue E2E_LOCAL=1 E2E_WORKSPACE=1 E2E_LIVE_AI=1 E2E_CHANNEL=chro
 Set `E2E_AI_MODEL` to a name from [Models](#models) to use the same model for both live edits. The following additional walkthrough makes two billable tasks on that model. It checks a read-only plan, linked implementation with restricted edits, creation of a nested component and real button interactions in the preview.
 
 ```sh
-E2E_LOCAL=1 E2E_CHANNEL=chrome E2E_LIVE_AI=1 E2E_AI_MODEL=qwen3-coder-next npm run test:e2e -- local-plan.spec.ts
+E2E_LOCAL=1 E2E_CHANNEL=chrome E2E_LIVE_AI=1 E2E_AI_MODEL=minimax-m2.5 npm run test:e2e -- local-plan.spec.ts
 ```
 
 ### Company walkthrough

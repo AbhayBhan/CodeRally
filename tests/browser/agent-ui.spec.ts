@@ -26,7 +26,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
       JSON.stringify({
         type: 'init',
         peer: 'alpha',
-        models: ['devstral-2', 'qwen3-coder-next'],
+        models: ['minimax-m2.5', 'glm-5'],
         project,
         docs: {},
         posts,
@@ -84,7 +84,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
   await expect(approval).toHaveValue('review')
   await expect(page.getByRole('button', { name: '0 editable' })).toBeVisible()
   await approval.selectOption('auto')
-  await page.getByLabel('AI model').selectOption('qwen3-coder-next')
+  await page.getByLabel('AI model').selectOption('glm-5')
   await page.getByLabel('Send message').click()
   await expect(page.locator('article')).toHaveCount(2)
   expect(actions[0]).toMatchObject({ mode: 'plan', files: [] })
@@ -92,7 +92,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
     mode: 'auto',
     files: [],
     reference: posts[0].id,
-    model: 'qwen3-coder-next',
+    model: 'glm-5',
   })
   await input.fill('/remember Use sentence case')
   await page.getByLabel('Send message').click()
@@ -231,7 +231,7 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
   // A daily limit shows only once it is close, and says what to do when it runs out.
   const modelPicker = page.getByLabel('AI model')
   const limit = page.locator('.daily-limit')
-  const usage = (you: number, qwen: number, resets = Date.now() + 3_600_000) =>
+  const usage = (you: number, glm: number, resets = Date.now() + 3_600_000) =>
     socket.send(
       JSON.stringify({
         type: 'usage',
@@ -239,27 +239,25 @@ test('Plan, linked edit, team memory and comment controls', async ({ page }) => 
           resets,
           you: { used: you, cap: 2_000_000 },
           shared: { used: you, cap: 5_000_000 },
-          models: { 'qwen3-coder-next': { used: qwen, cap: 1_000_000 } },
+          models: { 'glm-5': { used: glm, cap: 1_000_000 } },
         },
       }),
     )
-  await modelPicker.selectOption('qwen3-coder-next')
+  await modelPicker.selectOption('glm-5')
   usage(300_000, 300_000)
   await meter.hover()
-  await expect(pop.locator('li', { hasText: 'Qwen3 Coder Next, your company' })).toContainText(
-    '300k / 1M',
-  )
+  await expect(pop.locator('li', { hasText: 'GLM 5, your company' })).toContainText('300k / 1M')
   await page.mouse.move(0, 0)
   await expect(limit).toHaveCount(0)
   usage(900_000, 850_000)
-  await expect(limit).toContainText("85% of your company's daily limit for Qwen3 Coder Next used.")
+  await expect(limit).toContainText("85% of your company's daily limit for GLM 5 used.")
   await expect(limit).toContainText('150k tokens left until')
   if (process.env.E2E_SHOT) await page.screenshot({ path: process.env.E2E_SHOT.replace('.', '-close.') })
   usage(1_000_000, 990_000)
-  await expect(limit).toContainText("Rally has reached your company's daily limit for Qwen3 Coder Next.")
+  await expect(limit).toContainText("Rally has reached your company's daily limit for GLM 5.")
   if (process.env.E2E_SHOT)
     await page.screenshot({ path: process.env.E2E_SHOT.replace('.', '-reached.') })
-  await modelPicker.selectOption('devstral-2')
+  await modelPicker.selectOption('minimax-m2.5')
   await expect(limit).toHaveCount(0)
   await expect(modelPicker.locator('option', { hasText: 'limit reached' })).toBeDisabled()
   usage(1_700_000, 990_000)

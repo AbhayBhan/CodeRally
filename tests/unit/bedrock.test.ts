@@ -11,7 +11,7 @@ import {
   type StepOptions,
 } from '../../backend/src/agent/step.ts'
 
-const qwen = 'qwen3-coder-next'
+const chosen = 'minimax-m2.5'
 const names = Object.keys(catalogue)
 const region = 'ap-south-1'
 
@@ -100,8 +100,8 @@ test('models limited for each company are ones people can choose', () => {
   }
 })
 
-test('MiniMax M2.5 is the default, and it and GLM 5 have 1M tokens a day for each company', () => {
-  assert.equal(choices[0], 'minimax-m2.5')
+test('people choose between MiniMax M2.5 and GLM 5, with 1M tokens a day for each company', () => {
+  assert.deepEqual(choices, ['minimax-m2.5', 'glm-5'])
   assert.equal(companyTokens['minimax-m2.5'], 1_000_000)
   assert.equal(companyTokens['glm-5'], 1_000_000)
 })
@@ -134,15 +134,15 @@ test('a reply cut off at the output limit keeps the parts that were complete', (
 
 test('requests go to Bedrock in the chosen region, with the key only in a header', async (t) => {
   const raw = JSON.stringify({ kind: 'finish', tools: [], message: 'Done', suggestion: '' })
-  const sent = await exchange(t, request(qwen), () => new Response(stepStream(raw)))
+  const sent = await exchange(t, request(chosen), () => new Response(stepStream(raw)))
   assert.equal(sent.out, raw)
   assert.equal(sent.url, 'https://bedrock-mantle.ap-south-1.api.aws/v1/chat/completions')
   assert.equal(sent.headers.get('authorization'), 'Bearer ' + sent.key)
   assert.ok(!JSON.stringify(sent.body).includes(sent.key))
 })
 
-test('Qwen steps and chat replies both arrive as tool calls', () => {
-  assert.ok(request(qwen, { stage: { type: 'chat' } }).body.tool_choice)
+test('steps and chat replies both arrive as tool calls', () => {
+  assert.ok(request(chosen, { stage: { type: 'chat' } }).body.tool_choice)
   const read = (events: unknown[]) => {
     const { result, callbacks } = capture()
     const reader = readCompletions(callbacks)
@@ -323,7 +323,7 @@ test('every step is one message, with code as plain text and the state after it'
     staged: [],
     nextStep: 'Make the edits now.',
   })
-  const { messages } = request(qwen, {}, render(input)).body
+  const { messages } = request(chosen, {}, render(input)).body
   assert.deepEqual(
     messages.map((m: { role: string }) => m.role),
     ['system', 'user'],
@@ -411,7 +411,7 @@ test('a model that goes silent is asked again, but a slow one and a cancelled ta
       )
     })
     const options = { region: 'ap-south-1', key: 'key', signal }
-    return sendStep(JSON.stringify(request(qwen).body), options, { text() {}, usage() {} })
+    return sendStep(JSON.stringify(request(chosen).body), options, { text() {}, usage() {} })
   }
   const pass = async (seconds: number) => {
     for (let s = 0; s < seconds; s++) {

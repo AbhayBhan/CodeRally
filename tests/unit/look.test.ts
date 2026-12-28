@@ -12,7 +12,7 @@ Object.assign(process.env, {
   MONGODB_URI: 'mongodb://127.0.0.1:27017',
   BEDROCK_API_KEY: 'test',
   BEDROCK_REGION: 'ap-south-1',
-  AI_MODELS: 'qwen3-coder-next',
+  AI_MODELS: 'minimax-m2.5',
   AI_CONCURRENCY: '20',
   AI_PAUSED: 'false',
   AI_TASK_TOKENS: '300000',
@@ -106,7 +106,7 @@ function stage(t: TestContext, answer: (id: string) => View | undefined, patch: 
     reply: 'Prepared changes.',
     mode: 'auto',
     status: 'applied',
-    model: 'qwen3-coder-next',
+    model: 'minimax-m2.5',
     changes: [{ before: null, after: { ...file } }],
     activity: [],
     tokens: 60_000,
@@ -253,6 +253,8 @@ test('an app seen broken is repaired in a new message, twice at most and within 
     tried: [],
   })
   assert.equal(repair.mode, 'auto')
+  // A model that is no longer offered cannot repair its own change, so the default one does.
+  assert.equal((await run({ model: 'devstral-2' })).added[0]?.model, 'minimax-m2.5')
   // The first request could not list a file that did not exist yet.
   assert.deepEqual(repair.scope, ['app'])
   assert.match(repair.prompt, /A blank page\.\n- Nothing is drawn\./)

@@ -368,7 +368,8 @@ export async function afterApply(r: Room, id: string, viewer: User) {
         {
           type: 'send',
           thread: post.thread,
-          model: post.model,
+          // The model that wrote the change may have been removed since.
+          model: models.find((name) => name === post.model),
           mode: post.mode === 'auto' ? 'auto' : 'review',
           // The files it created are not in the scope of the first request, and are the likeliest cause.
           files: [...new Set([...(post.scope ?? []), ...files])],
