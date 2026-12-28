@@ -149,7 +149,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
       }
       {
         name: 'AI_MODELS'
-        value: empty(models) ? 'qwen3-coder-next,qwen3-coder-30b,devstral-2' : join(models, ',')
+        value: empty(models) ? 'minimax-m2.5,glm-5,qwen3-coder-next,qwen3-coder-30b,devstral-2' : join(models, ',')
       }
       {
         name: 'AI_PAUSED'

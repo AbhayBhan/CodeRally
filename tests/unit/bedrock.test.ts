@@ -100,6 +100,12 @@ test('models limited for each company are ones people can choose', () => {
   }
 })
 
+test('MiniMax M2.5 is the default, and it and GLM 5 have 1M tokens a day for each company', () => {
+  assert.equal(choices[0], 'minimax-m2.5')
+  assert.equal(companyTokens['minimax-m2.5'], 1_000_000)
+  assert.equal(companyTokens['glm-5'], 1_000_000)
+})
+
 test('conversations are named by a small model nobody can choose', () => {
   assert.ok(!choices.includes(helperModel))
   const { body } = request(helperModel, { stage: { type: 'title' } })

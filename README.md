@@ -121,6 +121,8 @@ Every model runs on Amazon Bedrock with one API key. Owners and editors pick one
 
 | Name in `AI_MODELS` | Bedrock model ID from Mumbai | Price per 1M tokens in / out | Daily limit per company |
 | --- | --- | --- | --- |
+| `minimax-m2.5` | `minimax.minimax-m2.5` | $0.36 / $1.44 | 1M tokens |
+| `glm-5` | `zai.glm-5` | $1.20 / $3.84 | 1M tokens |
 | `qwen3-coder-next` | `qwen.qwen3-coder-next` | $0.60 / $1.44 | 1M tokens |
 | `qwen3-coder-30b` | `qwen.qwen3-coder-30b-a3b-instruct` | $0.18 / $0.71 | |
 | `devstral-2` | `mistral.devstral-2-123b` | $0.48 / $2.40 | |
@@ -147,7 +149,7 @@ The choice applies to the next AI message and is remembered per account in this 
 | `AI_MODELS` | Comma-separated models to offer, by default every model in the [Models](#models) table. The first is the default. |
 | `AI_USER_REQUESTS`, `AI_USER_TOKENS` | Daily limits for each person: 40 requests and 2,000,000 tokens. |
 | `AI_GLOBAL_TOKENS` | Daily token limit for the whole server, 5,000,000 by default. All daily limits reset at 00:00 UTC and count input, cached input and output alike. Operators can set `aiAllowanceExempt: true` on a single account document to lift its personal limits. The model and server limits still apply to it. |
-| `AI_OUTPUT_TOKENS` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. The Qwen3 Coder models return at most 16,000. |
+| `AI_OUTPUT_TOKENS` | Maximum output per call, 32,000 tokens by default, which includes the model's reasoning. The Qwen3 Coder models return at most 16,000 and MiniMax M2.5 at most 8,000. |
 | `AI_CONCURRENCY`, `AI_PAUSED` | Simultaneous tasks across the server and an operator pause switch. Restart after changing environment settings. |
 | `AI_REQUEST_GAP_MS` | Defaults to 500 ms between the end of one model response and the next request to the same model. Each model serves one request at a time, including retries. A longer wait after a rate limit takes precedence. Set to 0 to disable the extra pause. |
 | `AI_TASK_CALLS`, `AI_TASK_TOOLS`, `AI_TASK_SECONDS` | Defaults of 40 model steps, 120 tool operations and 900 seconds per task, enough to build a small app from a template. HTTP 429 responses are retried after the wait Bedrock names, or after 5 seconds growing to a minute, up to eight times per task, while the task has time left. |

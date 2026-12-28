@@ -10,6 +10,16 @@ export type Model = {
   internal?: boolean
 }
 export const catalogue: Record<string, Model> = {
+  'minimax-m2.5': {
+    bedrock: 'minimax.minimax-m2.5',
+    window: 196_000,
+    output: 8_000,
+  },
+  'glm-5': {
+    bedrock: 'zai.glm-5',
+    window: 200_000,
+    output: 32_000,
+  },
   'qwen3-coder-next': {
     bedrock: 'qwen.qwen3-coder-next',
     window: 256_000,
@@ -41,6 +51,8 @@ export const catalogue: Record<string, Model> = {
 // Models each company can use for only so many tokens a day. Add a model here to limit it. The rest
 // count only toward the daily limits for each person and the whole server.
 export const companyTokens: Record<string, number> = {
+  'minimax-m2.5': 1_000_000,
+  'glm-5': 1_000_000,
   'qwen3-coder-next': 1_000_000,
 }
 // The models people can choose from.

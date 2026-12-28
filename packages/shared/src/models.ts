@@ -1,5 +1,7 @@
 // Display names for the models. Their settings are in backend/src/agent/models.ts.
 const names: Record<string, string> = {
+  'minimax-m2.5': 'MiniMax M2.5',
+  'glm-5': 'GLM 5',
   'qwen3-coder-next': 'Qwen3 Coder Next',
   'qwen3-coder-30b': 'Qwen3 Coder 30B',
   'devstral-2': 'Mistral Devstral 2',

@@ -335,6 +335,11 @@ test('a company running out of one model keeps the others, and other companies k
       return e.remaining === 20_000
     },
   )
+  rows.set(day + 'acme:model:glm-5', 980_000)
+  await assert.rejects(
+    reserve('one', 'glm-5', 50_000, true),
+    /Your company's daily limit for GLM 5 has 20,000 tokens left/,
+  )
   // A real transaction undoes the refused reservation.
   rows.clear()
   rows.set(day + 'acme:model:qwen3-coder-next', 980_000)
