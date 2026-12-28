@@ -17,6 +17,10 @@ const hop = new Set([
   'trailer',
 ])
 
+// The app's own Authorization header, moved aside by backend/src/runtime/headers.ts because the
+// runner's token takes its place on the way here.
+const appAuthorization = 'x-rally-app-authorization'
+
 function waiting(port: number) {
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>Starting…</title>
 <body style="font:14px system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#596359;background:#f5f5ed">
@@ -32,7 +36,9 @@ export function forward(
 ) {
   const headers: http.OutgoingHttpHeaders = {}
   for (const [k, v] of Object.entries(req.headers))
-    if (!hop.has(k) && k !== 'authorization') headers[k] = v
+    if (!hop.has(k) && k !== 'authorization' && k !== appAuthorization) headers[k] = v
+  const own = req.headers[appAuthorization]
+  if (typeof own === 'string') headers.authorization = own
   headers.host = 'localhost:' + port
   const upstream = http.request({ host: target(port), port, method: req.method, path, headers }, (r) => {
     const out: http.OutgoingHttpHeaders = {}
@@ -59,7 +65,8 @@ export function forwardUpgrade(
     const lines = [req.method + ' ' + path + ' HTTP/1.1']
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const name = req.rawHeaders[i].toLowerCase()
-      if (name !== 'authorization' && name !== 'host')
+      if (name === appAuthorization) lines.push('Authorization: ' + req.rawHeaders[i + 1])
+      else if (name !== 'authorization' && name !== 'host')
         lines.push(req.rawHeaders[i] + ': ' + req.rawHeaders[i + 1])
     }
     lines.push('Host: localhost:' + port)

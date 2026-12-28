@@ -5,6 +5,7 @@ import type { Duplex } from 'node:stream'
 import type { User } from '@rally/shared'
 import { env } from '../config.ts'
 import { room, type Room } from '../services/room.ts'
+import { hop, runnerHeaders, runnerUpgrade } from './headers.ts'
 import { existing } from './workspace.ts'
 import { inject, problemReport, reporterPath, reporterScript, reportPath } from './reporter.ts'
 
@@ -15,15 +16,6 @@ type Capability = { project: string; user: string; expires: number }
 const capabilities = new Map<string, Capability>()
 const LIFETIME = 12 * 3600_000
 const alphabet = 'abcdefghijklmnopqrstuvwxyz234567'
-const hop = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'transfer-encoding',
-  'upgrade',
-  'te',
-  'trailer',
-])
 
 function label() {
   let s = ''
@@ -101,9 +93,6 @@ function page(res: http.ServerResponse, status: number, message: string, wait?: 
   res.end(`<!doctype html><meta charset="utf-8">${wait ? '<meta http-equiv="refresh" content="2">' : ''}<title>Preview</title>
 <body style="font:14px system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#596359;background:#f5f5ed"><p>${message}</p></body>`)
 }
-function forwarded(req: http.IncomingMessage) {
-  return { 'x-forwarded-host': req.headers.host ?? '', 'x-forwarded-proto': env.RUNTIME_PREVIEW_SCHEME }
-}
 
 const script = reporterScript(env.APP_ORIGIN)
 async function received(req: http.IncomingMessage, max: number) {
@@ -166,9 +155,7 @@ export function startPreviewServer() {
       res.writeHead(204, { 'cache-control': 'no-store' })
       return res.end()
     }
-    const headers: http.OutgoingHttpHeaders = { ...forwarded(req) }
-    for (const [k, v] of Object.entries(req.headers)) if (!hop.has(k) && k !== 'host') headers[k] = v
-    headers.authorization = 'Bearer ' + t.w.token
+    const headers = runnerHeaders(req, t.w.token, env.RUNTIME_PREVIEW_SCHEME)
     // Ask for pages uncompressed, so the reporter can be added.
     const document = req.method === 'GET' && /text\/html/i.test(req.headers.accept ?? '')
     if (document) headers['accept-encoding'] = 'identity'
@@ -206,18 +193,8 @@ export function startPreviewServer() {
     const { w, port } = t
     const runner = new URL(w.url)
     const upstream = net.connect({ host: runner.hostname, port: Number(runner.port) }, () => {
-      const lines = [
-        'GET /proxy/' + port + (req.url ?? '/') + ' HTTP/1.1',
-        'Host: ' + runner.host,
-        'Authorization: Bearer ' + w.token,
-      ]
-      for (const [k, v] of Object.entries(forwarded(req))) lines.push(k + ': ' + v)
-      for (let i = 0; i < req.rawHeaders.length; i += 2) {
-        const name = req.rawHeaders[i].toLowerCase()
-        if (name !== 'host' && name !== 'authorization' && !name.startsWith('x-forwarded-'))
-          lines.push(req.rawHeaders[i] + ': ' + req.rawHeaders[i + 1])
-      }
-      upstream.write(lines.join('\r\n') + '\r\n\r\n')
+      const scheme = env.RUNTIME_PREVIEW_SCHEME
+      upstream.write(runnerUpgrade(req, { host: runner.host, port, token: w.token, scheme }))
       if (head.length) upstream.write(head)
       upstream.pipe(socket)
       socket.pipe(upstream)
