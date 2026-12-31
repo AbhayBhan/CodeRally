@@ -12,8 +12,9 @@ install dependencies with `npm ci`. See [README.md](README.md) for local configu
   both the sender and receiver. Keep validation and merge rules in `packages/shared/src/`.
 - **API and storage.** Keep HTTP and WebSocket handlers in `backend/src/routes/`, business logic
   in `backend/src/services/` and MongoDB access in `backend/src/repository/`.
-- **Rally.** Start with `backend/src/agent/orchestrator.ts` for task execution and
-  `backend/src/agent/apply.ts` for proposal review, conflicts and applying edits.
+- **Rally.** `backend/src/agent/orchestrator.ts` lists the phases of a step, and each phase is a file
+  in `backend/src/agent/task/`. Add behavior as a rule or phase there, and keep state in the class
+  that owns it. `backend/src/agent/apply.ts` handles proposal review, conflicts and applying edits.
 - **Preview and workspaces.** Instant React projects use `compiler/` and the separate `preview/`
   shell. For Vite and Express, `backend/src/runtime/` manages containers and `runner/` runs inside them.
 

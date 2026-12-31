@@ -200,8 +200,8 @@ export function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 }
 
 // Only stream an answer or plan, after a tools array that is empty or says none. Hold code and JSON until validation so
-// a misplaced patch never appears in the chat, even briefly. Questions must pass the orchestrator's
-// file-read check before appearing in chat.
+// a misplaced patch never appears in the chat, even briefly. Questions must pass the
+// file-read check in task/reply.ts before appearing in chat.
 function replyPrefix(raw: string): string {
   const match =
     /^\s*\{\s*"kind"\s*:\s*"(?:answer|plan)"\s*,\s*"tools"\s*:\s*\[\s*(?:\{\s*"tool"\s*:\s*"none"\s*\}\s*)?\]\s*,\s*"message"\s*:\s*"((?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/.exec(

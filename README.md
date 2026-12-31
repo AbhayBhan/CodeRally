@@ -36,7 +36,7 @@ Code Rally is a browser workspace where a company's team builds software togethe
 | `routes/` | HTTP and WebSocket handlers only: `auth`, `company`, `projects`, `workspace` (webview, secrets, terminals) and `live` (the project connection) |
 | `services/` | Business logic: accounts, sessions, companies, project access, the in-memory project `room`, actions, builds, secrets, templates and `ai.ts`, which admits and runs Rally tasks, and `allowance.ts`, the daily token limits |
 | `repository/` | MongoDB: the client, collections, transactions and the single-writer application lease |
-| `agent/` | Rally: the step loop (`orchestrator.ts`), instructions, tools and the in-memory draft, the Amazon Bedrock clients (`bedrock.ts`) and request queue, context budgets, memory, draft checks, review, apply and merge |
+| `agent/` | Rally: the step loop (`orchestrator.ts`) and its phases (`task/`), instructions, tools and the in-memory draft, the Amazon Bedrock clients (`bedrock.ts`) and request queue, context budgets, memory, draft checks, review, apply and merge |
 | `runtime/` | Workspace containers: the Docker adapter, container spec, file sync, terminals, the webview proxy and the browser error reporter |
 | `utils/` | Small helpers: hashing, passwords, sealed secrets, Yjs documents and input validation |
 
