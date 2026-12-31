@@ -42,6 +42,7 @@ import {
   type Stage,
 } from './build-plan.ts'
 import type { AskHelper, HelperAnswer } from './helper.ts'
+import type { Finding, Investigation } from './investigate.ts'
 import {
   announcesEdits,
   blankCanvas,
@@ -55,7 +56,9 @@ import {
   nestedHooks,
   promisesMore,
   readsForQuestion,
+  reportsProblem,
   requestsFileRead,
+  severalParts,
   unconnected,
   withoutStrictMode,
 } from './heuristics.ts'
@@ -119,11 +122,11 @@ const mendFiles = 16_000
 const app = 'src/App.tsx'
 // Steps that a file stays in view after it was opened or last changed.
 const inView = 4
-// A draft with fewer changed lines than this is not reviewed: the review would cost more than the edit.
+// A draft with fewer changed lines than this is reviewed only when the request has several parts.
 const smallEdit = 120
 // Longer files are changed by edits. Writing one again would fill the reply.
 const longestRewrite = 600
-// A longer request than this has many parts, so even a small draft for it is reviewed.
+// A longer request than this has many parts, however it is written.
 const longRequest = 1500
 // With fewer tokens left than this, the task is told to finish with what matters most.
 const nearlySpent = 45_000
@@ -131,6 +134,8 @@ const nearlySpent = 45_000
 // it stops because that did not help either.
 const circling = 3
 const stuckSteps = 7
+// Steps that only read before the investigator, when it is on, looks for the cause instead.
+const searching = 3
 type Options = {
   plan: boolean
   base: Source[]
@@ -143,12 +148,21 @@ type Options = {
   // end the task. A stage is a call with its own response format. used receives what the call cost.
   call: (
     input: string,
-    options: { final: boolean; stage?: CallStage; act?: boolean; used: (spent: Spent) => void },
+    options: {
+      final: boolean
+      stage?: CallStage
+      act?: boolean
+      used: (spent: Spent) => void
+    },
   ) => Promise<unknown>
   // Tokens this task may still use.
   tokensLeft?: () => number
   // Ask a small, fast model to make one decision. Everything works without an answer.
   ask?: AskHelper
+  // Have a second agent find something out in the code. Undefined when it found nothing.
+  investigate?: (
+    input: Pick<Investigation, 'question' | 'request' | 'errors' | 'sources'>,
+  ) => Promise<Finding | undefined>
   outputTokens?: number
   check: Check
   // False for workspace projects, whose servers cannot be checked by bundling.
@@ -254,6 +268,9 @@ export async function runAgent(o: Options): Promise<Result> {
   // What the last step's tools returned. The next message sends it once.
   let results: { tool: string; path?: string; [key: string]: unknown }[] = []
   let omitted = 0
+  // What the investigator found. It stays in every message, because nobody looks it up again.
+  let finding: Finding | undefined
+  let investigated = false
   const resultBytes = 36_000
   let plan = '',
     remaining = o.tools,
@@ -303,7 +320,12 @@ export async function runAgent(o: Options): Promise<Result> {
   let correction: string | undefined
   let recoveredRead = false
   // Set after a step without tools, until one edits or runs something.
-  let retried = false
+  // Steps without any tool since the last edit.
+  let empties = 0
+  // Files it tried to change without permission, one entry for each try.
+  const refused: string[] = []
+  // Every file it asked for in this task, the latest last.
+  const visited = new Set<string>()
   // Set when a finish changed nothing. Asked once per task.
   let askedForEdits = false
   // Whether a step tried to edit files, even if the text came out identical.
@@ -338,6 +360,8 @@ export async function runAgent(o: Options): Promise<Result> {
   // change a few of many files, say that they changed them all and then go in circles. Given the files
   // one group at a time they do the work.
   let revising: string[] = []
+  // Files the request names that are too long to write again in one reply. They are changed by edits.
+  let tooLong: string[] = []
   let revised = false
   let revisionMisses = 0
   // What a review found missing in them.
@@ -733,21 +757,24 @@ export async function runAgent(o: Options): Promise<Result> {
     const left = named.filter((path) => !changed.has(path))
     return left.length >= 2 && (few || left.length > named.length / 2) ? left : []
   }
+  const textOf = (path: string) => draft.sources.find((f) => f.path === path && !f.folder)?.text
+  // Whether a model can return this file whole, with room for changes, JSON escapes and its reasoning.
+  function fitsReply(text = '') {
+    return (
+      !!text && text.split('\n').length <= longestRewrite && estimateTokens(text) * 1.5 <= replyTokens
+    )
+  }
   // Hand out the files that are left, once in a task. False when they are not suited for it.
   function distribute(left: string[], least = 2) {
     if (revised || o.plan || left.length < least) return false
     const fixed = new Set(draft.readOnlyPaths)
-    const fit = left.filter((path) => {
-      const text = draft.sources.find((f) => f.path === path && !f.folder)?.text
-      return (
-        text &&
-        !fixed.has(path) &&
-        /\.(?:[cm]?[jt]sx?|css|html|vue|svelte)$/.test(path) &&
-        text.split('\n').length <= longestRewrite
-      )
-    })
-    if (fit.length < least) return false
+    const suited = left.filter(
+      (path) => textOf(path) && !fixed.has(path) && /\.(?:[cm]?[jt]sx?|css|html|vue|svelte)$/.test(path),
+    )
+    const fit = suited.filter((path) => fitsReply(textOf(path)))
+    if (suited.length < least || fit.length < 2) return false
     revised = true
+    tooLong = suited.filter((path) => !fit.includes(path))
     revising = fit
     leftBefore = left.length
     o.activity(`Still to change: ${fit.join(', ')}. Taking them a group at a time.`)
@@ -1072,6 +1099,7 @@ export async function runAgent(o: Options): Promise<Result> {
         : undefined,
       diagnostics: failing() ? listErrors(errors, 6000, draft.sources) : undefined,
       hints: hints.length ? [...new Set(hints)] : undefined,
+      finding,
       secondOpinion: freshOpinion(),
       correction,
       nextStep:
@@ -1131,8 +1159,7 @@ export async function runAgent(o: Options): Promise<Result> {
     )
     const heavy = errorPaths().filter((path) => {
       const text = mine.get(path)
-      if (!text || text.split('\n').length > longestRewrite || (rewrites.get(path) ?? 0) >= 2)
-        return false
+      if (!fitsReply(text) || (rewrites.get(path) ?? 0) >= 2) return false
       const own = errors.filter((e) => blamed(e) === path)
       return (
         own.length >= 4 ||
@@ -1146,7 +1173,7 @@ export async function runAgent(o: Options): Promise<Result> {
       (path) =>
         !importedFiles(draft.sources, path).some((used) => used !== path && heavy.includes(used)),
     )
-    let room = Math.min(replyTokens * 0.7, 8000)
+    let room = Math.min(replyTokens * 0.7, 8000) / (overflows + 1)
     return (first.length ? first : heavy).filter((path, i) => {
       room -= estimateTokens(mine.get(path)!) * 1.2
       return !i || room > 0
@@ -1339,6 +1366,48 @@ export async function runAgent(o: Options): Promise<Result> {
     o.activity('The reply could not be used. Asking again.')
     return true
   }
+  // Ask once for edits to the files that were too long to write again. False when none is left.
+  function editTooLong() {
+    const changed = new Set(draft.changes.flatMap((c) => c.after?.path ?? []))
+    const left = tooLong.filter((path) => !changed.has(path))
+    tooLong = []
+    if (!left.length) return false
+    correction =
+      'These files are too long to return whole, so nothing has changed in them yet: ' +
+      left.join(', ') +
+      '. Do what the request asks in them with edit_file: several short edits, each with a match that occurs once. If one needs no change, say so in message and finish.'
+    for (const path of left.slice(0, 6).toReversed()) inspect(path, true)
+    return true
+  }
+  // Rally opened file after file without finding what to change. A second agent then follows the
+  // behavior through the code in a conversation of its own, once per task.
+  async function lookInto() {
+    if (!o.investigate || investigated || o.plan || build || mustEdit || draft.changes.length)
+      return false
+    investigated = true
+    o.activity('Not found yet. A second agent is following it through the code.')
+    finding = await o.investigate({
+      question:
+        'Which code causes what the team describes, or decides it, and which lines have to change?' +
+        (visited.size
+          ? ' The coding agent opened ' + [...visited].slice(-12).join(', ') + ' and is not sure yet.'
+          : '') +
+        (progressNote ? ' Its last note, which may be wrong: ' + progressNote.slice(0, 400) : ''),
+      request: brief,
+      sources: draft.sources,
+    })
+    o.guard()
+    if (!finding) return false
+    looks = 0
+    for (const { path, line } of finding.places.toReversed()) {
+      const { length } = draft.sources.find((f) => f.path === path)!.text.split('\n')
+      inspect(path, length <= 150 || [[Math.max(1, line - 25), Math.min(length, line + 25)]])
+    }
+    jot('A second agent looked for the cause: ' + finding.cause)
+    correction =
+      'A second agent followed this through the code. finding says what it found, and its places are in this message. Check it against the code, then make the edits now.'
+    return true
+  }
   // Ask once for the edits after a step that ended the task without changing any file.
   function askForEdits() {
     askedForEdits = true
@@ -1389,6 +1458,7 @@ export async function runAgent(o: Options): Promise<Result> {
     freshApp(o.base, o.scope)
       ? new BuildPlan(!!o.resolvePackage, Math.floor(replyTokens * 0.6))
       : undefined
+  const problem = !o.plan && !build && reportsProblem(brief)
   let groupError: string | undefined
   // What the last call cost, until it is recorded with its step.
   let spent: Spent | undefined
@@ -1512,6 +1582,24 @@ export async function runAgent(o: Options): Promise<Result> {
           record({ stage: stage?.type, note: 'Reply cut off at the output limit', tokens: spent })
           if (stage?.type === 'files' && callsLeft > 1 && build!.split()) {
             o.activity('Model output limit reached. Splitting this file group in two.')
+            continue
+          }
+          // Asking for the same file or fix again gets the same reply. Edits need far less of it.
+          const alone = !!stage && 'paths' in stage && stage.paths.length === 1
+          if (callsLeft > 1 && stage && (fixing || stage.type === 'revise') && (alone || overflows)) {
+            overflows = 0
+            groupError = undefined
+            if (stage.type === 'revise') {
+              const { paths } = stage
+              revising = revising.filter((path) => !paths.includes(path))
+              tooLong.push(...paths)
+              // After a review the files are changed already, and what it found missing still counts.
+              if (!revising.length && !editTooLong() && missing) {
+                correction = missing
+                for (const path of paths) inspect(path, true)
+              }
+            } else missed(stage)
+            o.activity('Too long for one reply. Changing it with edits instead.')
             continue
           }
           if (overflows < 2 && callsLeft > 1 && remaining > 0) {
@@ -1672,6 +1760,16 @@ export async function runAgent(o: Options): Promise<Result> {
         if (draft.changes.length) return await proposal(problem.message)
         throw problem
       }
+      const { data } = parsed
+      if (
+        ['ask', 'answer', 'plan'].includes(data.kind) &&
+        !data.tools.length &&
+        (!data.message.trim() || brokenReply(data.message))
+      ) {
+        if (askAgain('its message was empty or unreadable', callsLeft)) continue
+        if (draft.changes.length) return await proposal('The model did not finish its answer.')
+        throw new BadReply('its message was empty or unreadable')
+      }
       unusable = 0
       answered = true
       replyProblem = undefined
@@ -1695,6 +1793,13 @@ export async function runAgent(o: Options): Promise<Result> {
           ),
         }),
       )
+      // A question or an answer that comes with tools is not the end of the work: do those first.
+      if (tools.length && (kind === 'ask' || kind === 'answer' || kind === 'plan')) {
+        const edits = tools.some((t) => !readTools.has(t.tool))
+        if (edits && (kind === 'answer' || callsLeft === 1)) kind = 'finish'
+        else if (callsLeft > 1) kind = 'continue'
+        else tools = []
+      }
       if (kind === 'ask' && !tools.length && requestsFileRead(message, draft.paths)) {
         if (!recoveredRead && draft.paths.length && n + 1 < o.calls && remaining > 0) {
           recoveredRead = true
@@ -1731,15 +1836,25 @@ export async function runAgent(o: Options): Promise<Result> {
         !o.plan &&
         !tools.length &&
         !settled &&
-        brief.length >= longRequest &&
+        (brief.length >= longRequest || problem) &&
         callsLeft > 1 &&
         remaining
       ) {
         settled = true
-        if (!distribute(unchangedFiles(true), 3))
+        if (problem && !draft.changes.length) {
+          if (!(await lookInto())) {
+            for (const path of [...visited].slice(-6)) if (textOf(path)) inspect(path, true)
+            correction =
+              'The team reports a problem and cannot tell you more than what they see. Do not ask them what the code can tell you: start where it shows, follow the values through every function and helper they pass, and open those files now. Then fix the cause. Ask again only for something that only the team knows.'
+          }
+        } else if (!distribute(unchangedFiles(true), 3))
           correction =
             'The request is detailed, so do not ask about it. Where it leaves something open, keep what the project does now or choose what fits best, and say in message what you chose. Start with the edits now. Ask again only for something that you cannot do without the team, such as a secret or an account.'
-        o.activity('Settling the details itself instead of asking')
+        o.activity(
+          problem
+            ? 'Looking for the cause in the code instead of asking'
+            : 'Settling the details itself instead of asking',
+        )
         continue
       }
       // A question that asks nothing and announces edits is a step without its tools.
@@ -1763,12 +1878,14 @@ export async function runAgent(o: Options): Promise<Result> {
                 ?.outcome === 'unfinished'))
         o.guard()
         if (unfinished) {
-          if (!distribute(unchangedFiles(true), 3)) askForEdits()
+          if (!distribute(unchangedFiles(true), 3)) {
+            askForEdits()
+            if (problem) await lookInto()
+          }
           continue
         }
       }
       if (kind === 'answer' || kind === 'ask' || kind === 'plan') {
-        ensure(!tools.length && message.trim() && !brokenReply(message), 'Invalid assistant answer.')
         if (draft.changes.length) {
           await compile()
           if (!errors.length) {
@@ -1794,12 +1911,19 @@ export async function runAgent(o: Options): Promise<Result> {
         if (callsLeft === 1) return await proposal('Agent call limit reached.')
         // A second empty step: check the draft instead of stopping blind, so it is offered as a
         // partial draft when it passes, or stopped with its real errors when it fails.
-        if (retried) {
-          if (draft.changes.length) return await proposal('The model stopped sending actions.')
-          ensure(false, 'The model returned another empty step after a retry.')
-        }
+        if (empties && draft.changes.length) return await proposal('The model stopped sending actions.')
+        if (empties >= 2)
+          return {
+            kind: 'blocked',
+            stopReason: 'The model stopped sending actions.',
+            reply:
+              (o.plan
+                ? 'Rally stopped before the plan was finished.'
+                : '**No files changed.** Rally stopped without making an edit, so your request is still open.') +
+              (progressNote ? '\n\nIts last note, not verified: ' + progressNote : ''),
+          }
         ensure(remaining > 0, 'Tool limit reached.')
-        retried = true
+        empties++
         jot(
           'sent no tools, so nothing changed' +
             (message.trim() ? '. Its plan: ' + message.trim().slice(0, 160) : ''),
@@ -1807,12 +1931,15 @@ export async function runAgent(o: Options): Promise<Result> {
         correction = o.plan
           ? 'The last continue step contained no tools. Request a read or search if needed, or return the completed plan, answer or question now.'
           : 'The last continue step contained no tools, so nothing happened. Send the next tool batch now, using finish for final edits. Do not repeat the plan or announce future work.'
-        o.activity('The model returned no actions. Retrying once.')
+        o.activity('The model returned no actions. Asking again.')
+        // It may be missing what it read some steps ago.
+        if (empties > 1) for (const path of [...visited].slice(-6)) if (textOf(path)) inspect(path, true)
+        await lookInto()
         continue
       }
       // A step that edits or runs something resets the empty-step allowance; reads do not, so a
       // model cannot alternate empty steps and reads forever.
-      if (tools.some((t) => !readTools.has(t.tool))) retried = false
+      if (tools.some((t) => !readTools.has(t.tool))) empties = 0
       // A bad lookup does not invalidate other observations. Any batch that
       // can change the draft still rolls back in full if an operation fails.
       const inspection = tools.every((t) => readTools.has(t.tool))
@@ -1833,6 +1960,10 @@ export async function runAgent(o: Options): Promise<Result> {
         o.guard()
         remaining--
         const inContext = t.tool === 'read_file' && shownWhole.has(t.path)
+        if (t.tool === 'read_file') {
+          visited.delete(t.path)
+          visited.add(t.path)
+        }
         if (!inContext && !['search_files', 'list_files', 'get_diff'].includes(t.tool)) fresh = true
         if ('path' in t && !readTools.has(t.tool)) attempted = true
         const key = JSON.stringify([draft.version, t])
@@ -2004,9 +2135,20 @@ export async function runAgent(o: Options): Promise<Result> {
           })
           did = ['nothing was changed, because ' + label + ' failed: ' + e.message]
           discarded = true
+          if ('path' in t && e.message.startsWith('Read-only file')) refused.push(t.path)
           break
         }
       }
+      // Only the team can allow it, so more tries would only cost more.
+      if (refused.length > 1 && !draft.changes.length)
+        return {
+          kind: 'ask',
+          reply:
+            '**No files changed.** The change belongs in ' +
+            [...new Set(refused)].map((path) => '`' + path + '`').join(', ') +
+            ', which Rally may not edit for this request. Tick it under **Files Rally may edit** and send the request again.' +
+            (finding ? '\n\nLikely cause: ' + finding.cause : ''),
+        }
       const noted = message.trim() && !brokenReply(message) ? ' — ' + message.trim().slice(0, 160) : ''
       // A note may claim edits that were never sent, and later steps believe the log.
       if (did.length)
@@ -2093,6 +2235,12 @@ export async function runAgent(o: Options): Promise<Result> {
         const repeated = draft.version === checkpoint.version && retained.every((key) => seen.has(key))
         const first = tools[0]
         const detail = 'path' in first ? first.tool + ' ' + first.path.slice(0, 180) : first.tool
+        // Going nowhere is when a second agent helps, and what it found is a reason to go on.
+        if ((looks >= searching || repeated) && callsLeft > 1 && remaining && (await lookInto())) {
+          stalled = false
+          for (const key of retained) seen.add(key)
+          continue
+        }
         if (stalled && repeated)
           return await proposal(
             'The agent repeated prior steps without progress. Last batch began with ' + detail + '.',
@@ -2109,7 +2257,10 @@ export async function runAgent(o: Options): Promise<Result> {
       // then report plainly that no file changed.
       if (!draft.changes.length) {
         if (!askedForEdits && callsLeft > 1 && remaining) {
-          if (!distribute(unchangedFiles(true), 3)) askForEdits()
+          if (!distribute(unchangedFiles(true), 3)) {
+            askForEdits()
+            if (problem) await lookInto()
+          }
           continue
         }
         const commandsRun = ran.length
@@ -2161,6 +2312,7 @@ export async function runAgent(o: Options): Promise<Result> {
         o.activity(`Not changed yet: ${left.join(', ')}. Asking Rally to finish them.`)
         continue
       }
+      if (callsLeft > 1 && remaining && editTooLong()) continue
       await compile()
       if (errors.length) continue
       if (o.verify !== false) passed = draft.fork()
@@ -2212,7 +2364,7 @@ export async function runAgent(o: Options): Promise<Result> {
         !mustEdit &&
         !reviews &&
         callsLeft > 1 &&
-        (build || changedLines() >= smallEdit || brief.length >= longRequest)
+        (build || changedLines() >= smallEdit || brief.length >= longRequest || severalParts(brief))
       ) {
         verdict = await review()
         const gaps = verdict?.filter((i) => i.status === 'missing' || i.status === 'partly') ?? []
@@ -2230,9 +2382,7 @@ export async function runAgent(o: Options): Promise<Result> {
           for (const path of affected.toReversed()) inspect(path, true)
           // Files this task wrote are written again with what is missing. Others are changed by edits.
           const wrote = draft.changes.flatMap((c) =>
-            c.after &&
-            (!c.before || rewritten.has(c.after.path)) &&
-            c.after.text.split('\n').length <= longestRewrite
+            c.after && (!c.before || rewritten.has(c.after.path)) && fitsReply(c.after.text)
               ? [c.after.path]
               : [],
           )

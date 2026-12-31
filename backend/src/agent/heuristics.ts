@@ -41,6 +41,24 @@ export function readsForQuestion(message: string, paths: string[]) {
   }))
 }
 
+// Whether a request asks for several things: a list of them, or a few sentences. Pasted code and error
+// output do not count.
+export function severalParts(request: string) {
+  const text = request.replace(/```[\s\S]*?(?:```|$)/g, ' ')
+  const listed = text.match(/^[ \t]*(?:\d{1,2}[.)]|[-*•])[ \t]+\S/gm)?.length ?? 0
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((s) => /[.!?]$/.test(s.trim()) && s.trim().split(/\s+/).length >= 3)
+  return listed >= 2 || sentences.length >= 4
+}
+
+// Whether a request reports that something does not work, so that its cause has to be found first.
+export function reportsProblem(request: string) {
+  return /\b(?:bugs?|broken|breaks|wrong(?:ly)?|incorrect(?:ly)?|crash(?:es|ed|ing)?|failing|fails to|(?:gets?|getting|got|gives?|throws?|sees?|seeing) (?:\w+ ){0,3}errors?|glitch(?:es)?|not working|stopped working|no longer (?:\w+ )?work\w*|(?:does|do|is|are|did|was|can)(?:n['’]t| not) (?:\w+ )?(?:work|show|load|appear|open|sav|updat|chang|start|mov|clos|count|match|respond|there|right|correct)\w*|fix (?:it|this|that|them))\b/i.test(
+    request,
+  )
+}
+
 // A finish note that says more work follows, such as "first …, then I'll connect the UI".
 export function promisesMore(note: string) {
   return /\b(?:then|next|after that|afterwards|later),? I(?:['’]ll| will| am going to|['’]m going to)\b|\bI(?:['’]ll| will) (?:then|next|also|now|still) (?:need to )?(?:connect|wire|add|build|create|implement|update|finish|hook|write)\b|\bstill (?:need|have) to\b/i.test(

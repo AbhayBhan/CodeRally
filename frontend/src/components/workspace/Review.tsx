@@ -190,7 +190,7 @@ export function Review({
             onClick={() => apply(true)}
           >
             <Check />
-            {undo ? 'Restore' : 'Apply changes'}
+            {busy ? 'Working…' : undo ? 'Restore' : 'Apply changes'}
           </button>
         )}
       </div>

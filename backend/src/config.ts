@@ -61,10 +61,14 @@ const schema = z
       ])
       .refine((names) => names.length > 0 && names.every((name) => choices.includes(name))),
     AI_PAUSED: z.stringbool().default(false),
+    // A second, read-only agent looks for the cause when Rally does not find it.
+    AI_INVESTIGATOR: z.stringbool().default(true),
     AI_USER_REQUESTS: count(40),
     AI_USER_TOKENS: count(2000000),
     AI_GLOBAL_TOKENS: count(5000000),
     AI_CONCURRENCY: count(3),
+    // Requests that one model may serve at once, across all tasks.
+    AI_MODEL_CONCURRENCY: count(3),
     AI_REQUEST_GAP_MS: z.coerce.number().int().min(0).max(60000).default(500),
     // Tasks carry the project and the conversation in context, so they take more steps and tokens.
     AI_TASK_CALLS: count(40),

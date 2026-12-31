@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { sendStep, stepRequest, Throttled } from '../agent/bedrock.ts'
+import { sendChat, sendStep, stepRequest, Throttled } from '../agent/bedrock.ts'
 import { finishedParts } from '../agent/step.ts'
 import { catalogue } from '../agent/models.ts'
 import {
@@ -25,21 +25,35 @@ import {
 } from '../agent/memory.ts'
 import { runAgent } from '../agent/orchestrator.ts'
 import { instructions } from '../agent/instructions.ts'
-import { BadReply, BudgetLimit, contextParts, fitRequest, logFault } from '../agent/budget.ts'
+import {
+  BadReply,
+  BudgetLimit,
+  contextParts,
+  estimateTokens,
+  fitRequest,
+  logFault,
+} from '../agent/budget.ts'
 import { ModelQueue } from '../agent/model-queue.ts'
+import {
+  investigate as lookInto,
+  report as reportTool,
+  type Investigation,
+  type SendChat,
+} from '../agent/investigate.ts'
+import { chatBody } from '../agent/completions.ts'
 import { stageInstructions } from '../agent/build-plan.ts'
 import { applyChecked } from '../agent/apply.ts'
 import { validateDraft } from '../agent/compile.ts'
 import { resolvePackage } from '../agent/packages.ts'
 import { render } from '../agent/view.ts'
 import { enabled as runtimes, existing, workspaceFor } from '../runtime/workspace.ts'
+import { runChecks, verifyCommand } from './checks.ts'
 import { secretNames } from './secrets.ts'
 import { cleanTitle, fallbackTitle } from '../agent/titles.ts'
 import {
   addsTests,
   asksForTests,
   asksToWriteTests,
-  failures,
   isTestFile,
   ranNoTests,
 } from '../agent/test-output.ts'
@@ -64,7 +78,12 @@ const replyTokens: Record<string, number> = {
   chat: 8000,
 }
 const shortReply = 5000
-const queues = new Map(models.map((model) => [model, new ModelQueue(env.AI_REQUEST_GAP_MS)]))
+// The investigator's replies are short. After this many tokens it has to report what it has.
+const investigatorReply = 4000
+const investigatorTokens = 40_000
+const queues = new Map(
+  models.map((model) => [model, new ModelQueue(env.AI_REQUEST_GAP_MS, env.AI_MODEL_CONCURRENCY)]),
+)
 let active = 0
 // Repairs Rally may make by itself after seeing the app broken, and the tokens one needs.
 const maxRepairs = 2
@@ -455,28 +474,28 @@ async function execute(
     else delete post.progress
     r.broadcast({ type: 'progress', id: post.id, progress: now })
   }
+  // Bedrock often names no wait, so back off from 5 seconds to a minute.
+  function slowDown(e: Throttled) {
+    const wait = Math.max(
+      env.AI_REQUEST_GAP_MS,
+      e.wait ?? Math.min(60_000, 5000 * 2 ** rateLimitRetries),
+    )
+    queue.cooldown(wait)
+    if (rateLimitRetries >= maxRateLimitRetries || wait >= deadline - Date.now())
+      throw new BudgetLimit(
+        'Amazon Bedrock is limiting this model. Choose another model or retry in ' +
+          Math.ceil(wait / 1000) +
+          ' seconds.',
+      )
+    rateLimitRetries++
+    progress()
+    activity('Model rate limited · Retry ' + rateLimitRetries + ' of ' + maxRateLimitRetries)
+  }
   // A repair shares the allowance of the request it belongs to.
   const tokensLeft = () =>
     Math.min(env.AI_TASK_TOKENS - (post.repair?.spent ?? 0), post.repair ? repairAllowance : Infinity) -
     (post.tokens ?? 0)
   const workspace = isWorkspaceProject(r.data.items)
-  const files = (sources: Source[]) =>
-    sources.filter((f) => !f.folder).map(({ path, text }) => ({ path, text }))
-  // Workspace drafts are checked with their own scripts in a private copy in the container:
-  // typecheck, test and build, whichever exist. A test script Rally adds is run too.
-  const verifyCommand = (sources: Source[]) => {
-    const manifest = sources.find((f) => f.path === 'package.json' && !f.folder)
-    let scripts: Record<string, unknown> = {}
-    try {
-      scripts = (manifest && JSON.parse(manifest.text).scripts) || {}
-    } catch {}
-    const steps = [
-      typeof scripts.typecheck === 'string' && 'npm run typecheck',
-      typeof scripts.test === 'string' && !/no test specified/i.test(scripts.test) && 'npm test',
-      typeof scripts.build === 'string' && 'npm run build',
-    ].filter(Boolean)
-    return steps.length ? steps.join(' && ') : undefined
-  }
   // Set by the latest check: `npm test` passed without running any tests.
   let noTests = false
   let testsRequested = asksForTests(post.prompt)
@@ -502,25 +521,17 @@ async function execute(
       ]
     const command = runtimes ? verifyCommand(sources) : undefined
     if (!command) return []
-    const result = await workspaceFor(r).exec(files(sources), command, 300, signal)
-    if (result.exitCode === 0) {
-      noTests = command.includes('npm test') && ranNoTests(result.output)
-      if (noTests && testsRequested)
-        return [
-          {
-            message:
-              'npm test passed without running any tests, but the request asks for tests. Add focused test files that the test script finds, such as src/<module>.test.ts for Vitest, and make sure they pass.',
-          },
-        ]
-      return []
-    }
-    if (result.install && result.install.exitCode !== 0)
-      return [{ message: 'Installing dependencies failed:\n' + result.install.output.slice(-3000) }]
-    if (result.timedOut) return [{ message: command + ' timed out:\n' + result.output.slice(-1500) }]
-    return failures(
-      result.output,
-      sources.filter((f) => !f.folder).map((f) => f.path),
-    )
+    const { passed, errors, output } = await runChecks(r, sources, command, signal)
+    if (!passed) return errors
+    noTests = command.includes('npm test') && ranNoTests(output)
+    if (noTests && testsRequested)
+      return [
+        {
+          message:
+            'npm test passed without running any tests, but the request asks for tests. Add focused test files that the test script finds, such as src/<module>.test.ts for Vitest, and make sure they pass.',
+        },
+      ]
+    return []
   }
   try {
     const rows = await posts
@@ -580,6 +591,72 @@ async function execute(
     testsRequested ||= asksForTests(context.retry?.editGoal ?? context.resume?.goal ?? '')
     testsToWrite ||=
       !post.repair && asksToWriteTests(context.retry?.editGoal ?? context.resume?.goal ?? '')
+    // The investigator's requests share Rally's queue, daily limits and task limit.
+    const investigate = async (
+      input: Pick<Investigation, 'question' | 'request' | 'errors' | 'sources'>,
+    ) => {
+      const tokens = { input: 0, output: 0 }
+      const send: SendChat = async (messages, tools, last) => {
+        const finish = last || tokens.input + tokens.output > investigatorTokens
+        const body = JSON.stringify(
+          chatBody(
+            catalogue[model].bedrock,
+            messages,
+            tools,
+            investigatorReply,
+            finish ? reportTool : undefined,
+          ),
+        )
+        const cost = estimateTokens(body) + 512 + investigatorReply
+        if (cost > tokensLeft()) throw new BudgetLimit('This task has too few tokens left.')
+        let settle: Awaited<ReturnType<typeof reserve>> | undefined
+        let submitted = false
+        let actual: number | undefined
+        try {
+          for (;;) {
+            const reply = await queue.run({ signal, deadline, activity }, async () => {
+              guard()
+              settle ??= await reserve(post.actor.id, model, cost, false)
+              post.calls = (post.calls ?? 0) + 1
+              submitted = true
+              progress({ phase: 'thinking' })
+              try {
+                return await sendChat(
+                  body,
+                  { region: env.BEDROCK_REGION, key: env.BEDROCK_API_KEY, signal },
+                  {
+                    text() {},
+                    usage(u) {
+                      actual = u.total
+                      tokens.input += u.input ?? 0
+                      tokens.output += u.total - (u.input ?? 0)
+                    },
+                    refused() {
+                      submitted = false
+                    },
+                  },
+                )
+              } catch (e) {
+                if (!(e instanceof Throttled)) throw e
+                slowDown(e)
+              }
+            })
+            if (reply) return reply
+          }
+        } finally {
+          progress()
+          post.tokens = (post.tokens ?? 0) + (actual ?? (submitted ? cost : 0))
+          if (actual !== undefined || !submitted) await settle?.(actual ?? 0)
+          void r.showUsage().catch(logFault)
+        }
+      }
+      try {
+        const readLogs = workspace && runtimes ? appLogs : undefined
+        return await lookInto({ ...input, readLogs, send, signal, activity })
+      } finally {
+        post.steps?.push({ stage: 'investigate', tokens })
+      }
+    }
     const result = await runAgent({
       resume: continued?.changes,
       steps: (post.steps = []),
@@ -619,6 +696,7 @@ async function execute(
             post.steps?.push({ stage: type, tokens })
           },
         }),
+      investigate: env.AI_INVESTIGATOR ? investigate : undefined,
       async call(input, { final, stage, act, used }) {
         // Small calls set aside a small reply, so a task is not stopped by tokens it would never use.
         const most = Math.min(outputTokens, replyTokens[stage?.type ?? 'step'] ?? outputTokens)
@@ -714,21 +792,7 @@ async function execute(
               } catch (e) {
                 if (e instanceof BadReply && !submitted) queue.cooldown(5000)
                 if (!(e instanceof Throttled)) throw e
-                // Bedrock often names no wait, so back off from 5 seconds to a minute.
-                const wait = Math.max(
-                  env.AI_REQUEST_GAP_MS,
-                  e.wait ?? Math.min(60_000, 5000 * 2 ** rateLimitRetries),
-                )
-                queue.cooldown(wait)
-                if (rateLimitRetries >= maxRateLimitRetries || wait >= deadline - Date.now())
-                  throw new BudgetLimit(
-                    'Amazon Bedrock is limiting this model. Choose another model or retry in ' +
-                      Math.ceil(wait / 1000) +
-                      ' seconds.',
-                  )
-                rateLimitRetries++
-                progress()
-                activity('Model rate limited · Retry ' + rateLimitRetries + ' of ' + maxRateLimitRetries)
+                slowDown(e)
               }
             })
             if (raw === undefined) continue

@@ -72,3 +72,36 @@ test('a longer provider cooldown survives failure and cancellation and blocks re
     /cooldown exceeds/,
   )
 })
+
+test('a model serves a few requests at once, and a rate limit on one holds back the others', async () => {
+  const queue = new ModelQueue(0, 2)
+  let live = 0
+  let most = 0
+  const order: number[] = []
+  const work = (n: number) =>
+    queue.run(task(), async () => {
+      most = Math.max(most, ++live)
+      order.push(n)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      live--
+    })
+  await Promise.all([1, 2, 3, 4, 5].map(work))
+  assert.equal(most, 2)
+  assert.deepEqual(order, [1, 2, 3, 4, 5])
+  // Every slot is free again, also after a failure.
+  await assert.rejects(queue.run(task(), () => Promise.reject(new Error('dropped'))))
+  most = 0
+  await Promise.all([6, 7].map(work))
+  assert.equal(most, 2)
+
+  const started = Date.now()
+  await queue.run(task(), async () => queue.cooldown(30))
+  // Both wait. The first is then told to wait again, which the second respects.
+  const at: number[] = []
+  const next = async () => {
+    at.push(Date.now() - started)
+    queue.cooldown(30)
+  }
+  await Promise.all([queue.run(task(), next), queue.run(task(), next)])
+  assert.ok(at[0] >= 29 && at[1] >= at[0] + 29, at.join())
+})

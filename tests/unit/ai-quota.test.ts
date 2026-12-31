@@ -17,6 +17,7 @@ Object.assign(process.env, {
   AI_USER_TOKENS: '500000',
   AI_GLOBAL_TOKENS: '5000000',
   AI_CONCURRENCY: '3',
+  AI_MODEL_CONCURRENCY: '1',
   AI_CONTEXT_TOKENS: '1000000',
   AI_OUTPUT_TOKENS: '6000',
   AI_REQUEST_GAP_MS: '5000',
@@ -141,7 +142,7 @@ test('two customers share one model, one request at a time in turn', async (t) =
   assert.equal(requests.length, 1)
   finishFirst()
   await setImmediate()
-  assert.ok(events.includes('Waiting for the current model request to finish'))
+  assert.ok(events.includes('Waiting for another model request to finish'))
   // The other customer goes next, one gap after the first response ends.
   for (let turn = 0; turn < 3; turn++) {
     t.mock.timers.tick(5_000)

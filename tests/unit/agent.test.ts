@@ -456,22 +456,33 @@ test('a model can announce a plan after reading the starter and then submit a co
   assert.equal(result.changes?.length, 1)
   assert.match(result.changes![0].after!.text, /Updated title/)
   assert.ok(result.compiled)
-  assert.equal(events.filter((s) => s.includes('Retrying once')).length, 1)
+  assert.equal(events.filter((s) => s.includes('Asking again')).length, 1)
 })
 
-test('empty continuations have one retry per task, even with intervening reads', async () => {
-  const script = [step('continue', []), step('continue', [read]), step('continue', [])]
-  await assert.rejects(
-    runAgent({
-      ...options,
-      call: async (input) => {
-        if (script.length === 1) assert.equal(JSON.parse(input).correction, undefined)
-        return script.shift()
-      },
-      check: async () => assert.fail(),
-    }),
-    /another empty step/,
-  )
+test('empty continuations have two retries per task, even with intervening reads', async () => {
+  const script = [
+    step('continue', []),
+    step('continue', [read]),
+    step('continue', []),
+    step('continue', [], 'The title is in App.tsx.'),
+  ]
+  const result = await runAgent({
+    ...options,
+    call: async (input) => {
+      const { correction, files } = JSON.parse(input)
+      if (script.length === 2) assert.equal(correction, undefined)
+      // The last try has what it read in view again.
+      if (script.length === 1) {
+        assert.match(correction, /no tools/)
+        assert.ok(files.some((f: Source) => f.path === app.path))
+      }
+      return script.shift()
+    },
+    check: async () => assert.fail(),
+  })
+  // The team hears where it got to, instead of only an error.
+  assert.equal(result.kind, 'blocked')
+  assert.match(result.reply, /No files changed.*still open[^]*not verified: The title is in App\.tsx\./)
   assert.equal(script.length, 0)
   let calls = 0
   await assert.rejects(
@@ -2171,6 +2182,74 @@ test('a task sees every file it needs at once, and cannot keep asking for files 
   assert.match(tools(true), /edit_file/)
 })
 
+test('a file too long for one reply is changed with edits, never asked for whole again', async () => {
+  const { OutputLimit } = await import('../../backend/src/agent/budget.ts')
+  const long = (name: string, lines: number) =>
+    at(
+      `src/${name}.ts`,
+      Array.from(
+        { length: lines },
+        (_, i) => `export const ${name}${i} = 'label ${i} of ${name}'\n`,
+      ).join(''),
+    )
+  const run = async (files: Source[], outputTokens: number, cut = false) => {
+    const calls: (string | undefined)[] = []
+    const corrections: string[] = []
+    const result = await runAgent({
+      ...options,
+      calls: 12,
+      base: [...base, ...files],
+      scope: [...options.scope, ...files.map((f) => f.id)],
+      context: { request: 'Say item, not label, in orders.ts, billing.ts and stock.ts.' },
+      outputTokens,
+      check: async () => [],
+      async call(input, { stage }) {
+        calls.push(stage && 'paths' in stage ? stage.type + ' ' + stage.paths.join() : stage?.type)
+        const { correction, files: shown } = JSON.parse(input)
+        if (stage?.type === 'review') return { items: [] }
+        if (stage?.type === 'revise') {
+          if (cut) throw new OutputLimit()
+          const text = (path: string) => shown.find((f: Source) => f.path === path).text
+          return {
+            files: Object.fromEntries(stage.paths.map((p) => [p, text(p).replaceAll('label', 'item')])),
+          }
+        }
+        if (calls.length === 1) return step('finish', [], 'Done.')
+        corrections.push(correction)
+        return step(
+          'finish',
+          files
+            .filter((f) => correction.includes(f.path) || !/\.ts\b/.test(correction))
+            .map((f) => ({ tool: 'edit_file', path: f.path, match: "'label 7 ", text: "'item 7 " })),
+          'Changed them.',
+        )
+      },
+    })
+    return { result, calls, corrections }
+  }
+  const files = [long('orders', 550), long('billing', 550), long('stock', 550)]
+  // A model with short replies edits them. One with long replies may write them again.
+  const short = await run(files, 8000)
+  assert.equal(short.result.kind, 'finish')
+  assert.equal(short.result.changes?.length, 3)
+  assert.ok(!short.calls.some((c) => c?.startsWith('revise')))
+  const roomy = await run(files, 32_000)
+  assert.equal(roomy.result.changes?.length, 3)
+  assert.ok(roomy.calls.some((c) => c?.startsWith('revise')))
+  // Short files are written again, and the long one left over is asked for as edits.
+  const mixed = await run([long('orders', 20), long('billing', 20), long('stock', 550)], 8000)
+  assert.equal(mixed.result.kind, 'finish')
+  assert.equal(mixed.result.changes?.length, 3)
+  assert.match(mixed.corrections.at(-1)!, /too long to return whole.*src\/stock\.ts/)
+  assert.doesNotMatch(mixed.corrections.at(-1)!, /src\/orders\.ts/)
+  // Replies that are cut off anyway: the group is split, and no file is asked for whole twice alone.
+  const cut = await run([long('orders', 60), long('billing', 60), long('stock', 60)], 8000, true)
+  assert.equal(cut.result.kind, 'finish')
+  assert.equal(cut.result.changes?.length, 3)
+  const whole = cut.calls.filter((c) => c?.startsWith('revise'))
+  assert.equal(new Set(whole).size, whole.length)
+})
+
 test('what a cut off reply finished is kept, and only the rest is asked for', async () => {
   const { OutputLimit } = await import('../../backend/src/agent/budget.ts')
   const make = (n: number) => ({
@@ -2862,6 +2941,39 @@ test('earlier turns carry their logs, the conversation leads the request, and ov
   )
 })
 
+test('a question or answer that comes with tools runs them first, and an empty one is asked for again', async () => {
+  const run = async (script: unknown[], calls = 8) => {
+    const inputs: { replyProblem?: string; results?: object[] }[] = []
+    const result = await runAgent({
+      ...options,
+      calls,
+      async call(input) {
+        inputs.push(JSON.parse(input))
+        return script.shift()
+      },
+    })
+    assert.equal(script.length, 0)
+    return { result, inputs }
+  }
+  const looked = await run([
+    step('ask', [read], 'Could the title come from somewhere else?'),
+    step('finish', [edit], 'Changed it.'),
+  ])
+  assert.equal(looked.result.kind, 'finish')
+  assert.match(JSON.stringify(looked.inputs[1].results), /read_file/)
+  const edited = await run([step('answer', [edit], 'Changed the title.')])
+  assert.equal(edited.result.kind, 'finish')
+  assert.match(edited.result.changes![0].after!.text, /Updated title/)
+  // With no step left, edits are kept and a question still reaches the team.
+  const last = await run([step('answer', [edit], 'Changed the title.')], 1)
+  assert.equal(last.result.changes?.length, 1)
+  const asked = await run([step('ask', [read], 'Which title do you want?')], 1)
+  assert.equal(asked.result.kind, 'ask')
+  const empty = await run([step('answer', [], ' '), step('finish', [edit], 'Changed it.')])
+  assert.equal(empty.result.kind, 'finish')
+  assert.match(empty.inputs[1].replyProblem!, /empty or unreadable/)
+})
+
 test('empty steps reset after an edit, and a repeat checks the draft instead of stopping blind', async () => {
   const events: string[] = []
   const script = [
@@ -2878,10 +2990,47 @@ test('empty steps reset after an edit, and a repeat checks the draft instead of 
     call: async () => script.shift(),
   })
   // An edit between empty steps reset the allowance; the repeat after it checked the draft.
-  assert.equal(events.filter((e) => e === 'The model returned no actions. Retrying once.').length, 2)
+  assert.equal(events.filter((e) => e === 'The model returned no actions. Asking again.').length, 2)
   assert.equal(result.kind, 'partial')
   assert.match(result.reply, /Partial draft/)
   assert.match(result.changes![0].after!.text, /Updated title/)
+})
+
+test('a file it may not edit is asked for after the second try, not tried until the tokens run out', async () => {
+  let calls = 0
+  const result = await runAgent({
+    ...options,
+    scope: [],
+    calls: 20,
+    call: async () => {
+      calls++
+      return step('finish', [edit], 'Changed the title.')
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(result.kind, 'ask')
+  assert.equal(result.changes, undefined)
+  assert.match(result.reply, /No files changed.*`src\/App\.tsx`.*Files Rally may edit/)
+})
+
+test('reports of a problem are told apart from features about errors', async () => {
+  const { reportsProblem } = await import('../../backend/src/agent/heuristics.ts')
+  for (const yes of [
+    'The total is wrong when I change the country.',
+    "The menu doesn't open on my phone",
+    'Saving is broken since yesterday',
+    'I get a strange error when I press Run',
+    'The game crashes after level 2',
+    'The list is not updating',
+  ])
+    assert.ok(reportsProblem(yes), yes)
+  for (const no of [
+    'Show an error message when the payment fails',
+    'Add a dark mode toggle to the header',
+    'Build a page that lists open orders',
+    'Make the title bigger and blue',
+  ])
+    assert.ok(!reportsProblem(no), no)
 })
 
 test('requests to write tests are told apart from keeping tests passing', async () => {
@@ -3118,6 +3267,44 @@ test('a small edit is not reviewed, and its reply keeps the note of the model', 
   })
   assert.match(result.reply, /Changed the title\./)
   assert.doesNotMatch(result.reply, /Checked against your request/)
+})
+
+test('a small edit for a request with several parts is reviewed', async () => {
+  const { severalParts } = await import('../../backend/src/agent/heuristics.ts')
+  const list = 'Please do this:\n1. Change the title\n2. Add a subtitle'
+  assert.ok(severalParts(list))
+  assert.ok(severalParts('- Change the title\n- Add a subtitle'))
+  assert.ok(
+    severalParts('Change the title. Add a subtitle below it. Show the date there. Hide it on phones.'),
+  )
+  for (const one of [
+    'Change the title',
+    'Change the title to v1.2.3. It is too long. Thanks!',
+    'Fix this:\n```\nIt failed here. It failed there. It failed again. It failed twice.\n- a b\n- c d\n```',
+    'Fix it: TypeError\n    at src/App.tsx:3:1\n    at src/main.tsx:4:2\n    at run (index.js:1)',
+  ])
+    assert.ok(!severalParts(one), one)
+  const stages: (string | undefined)[] = []
+  const result = await runAgent({
+    ...options,
+    context: { request: list },
+    review: true,
+    async call(_input, { stage }) {
+      stages.push(stage?.type)
+      if (stage?.type === 'review')
+        return {
+          items: [
+            { item: 'Change the title', status: 'done', visual: false, note: '' },
+            { item: 'Add a subtitle', status: 'missing', visual: false, note: 'No subtitle' },
+          ],
+        }
+      return stages.length === 1
+        ? step('finish', [edit], 'Did both.')
+        : step('finish', [{ ...edit, match: '</h1>', text: '</h1><h2>Sub</h2>' }], 'Added it.')
+    },
+  })
+  assert.deepEqual(stages.slice(0, 3), [undefined, 'review', undefined])
+  assert.match(result.changes![0].after!.text, /<h2>Sub<\/h2>/)
 })
 
 test('edits tolerate wrong indentation and trailing spaces, but never guess between two places', async () => {

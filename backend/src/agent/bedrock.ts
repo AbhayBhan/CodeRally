@@ -1,5 +1,5 @@
 import type { Model } from './models.ts'
-import { completionsBody, readCompletions } from './completions.ts'
+import { completionsBody, readChat, readCompletions } from './completions.ts'
 import { schemaFor, stream, type Callbacks, type StepOptions } from './step.ts'
 
 export { Throttled } from './step.ts'
@@ -38,7 +38,18 @@ export async function sendStep(
   cb: Callbacks,
 ) {
   const reader = readCompletions(cb)
-  const url = `https://bedrock-mantle.${region}.api.aws/v1/chat/completions`
-  await stream(url, key, body, signal, cb, reader.on)
+  await stream(address(region), key, body, signal, cb, reader.on)
+  return reader.end()
+}
+const address = (region: string) => `https://bedrock-mantle.${region}.api.aws/v1/chat/completions`
+
+// The same for one reply in a conversation.
+export async function sendChat(
+  body: string,
+  { region, key, signal }: { region: string; key: string; signal: AbortSignal },
+  cb: Callbacks,
+) {
+  const reader = readChat(cb)
+  await stream(address(region), key, body, signal, cb, reader.on)
   return reader.end()
 }

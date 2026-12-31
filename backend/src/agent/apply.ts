@@ -1,6 +1,7 @@
 import {
   ensure,
   isWorkspaceProject,
+  Problem,
   reconcile,
   type Reply,
   type Post,
@@ -9,6 +10,7 @@ import {
 } from '@rally/shared'
 import type { Room } from '../services/room.ts'
 import { fingerprint, type Check } from './compile.ts'
+import { firstError } from './heuristics.ts'
 import { materialize } from './tree.ts'
 
 // Called OUTSIDE the room queue. Re-read the proposal, roles and revision after every await
@@ -74,7 +76,14 @@ export async function applyChecked(
     })
     if (step.reply) return step.reply
     const errors = await check(step.candidate!, step.changed)
-    ensure(!errors.length, 'Merged project failed compilation. Request a revision before applying.', 409)
+    if (errors.length)
+      throw new Problem(
+        (isWorkspaceProject(step.candidate!)
+          ? 'The project changed since this was checked, and together they fail: ' +
+            firstError(errors[0])
+          : 'Merged project failed compilation.') + ' Request a revision before applying.',
+        409,
+      )
     verified = step.hash
   }
   throw Error('Validation interrupted')

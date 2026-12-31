@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import {
   ensure,
   inverse,
-  isWorkspaceProject,
   type Change,
   type User,
   type Action,
@@ -17,8 +16,8 @@ import { schedule } from './build.ts'
 import { env } from '../config.ts'
 import { updateMemories } from '../agent/memory.ts'
 import { applyChecked } from '../agent/apply.ts'
-import { validateDraft } from '../agent/compile.ts'
 import { afterApply, send } from './ai.ts'
+import { checkMerged } from './checks.ts'
 import { destroy } from '../runtime/workspace.ts'
 
 export async function redeem(r: Room, user: User, key: string) {
@@ -209,10 +208,7 @@ export async function approve(
       ensure(post?.changes && ['review', 'conflict'].includes(post.status), 'Proposal no longer pending')
       return post
     },
-    (sources, changed) =>
-      isWorkspaceProject(sources)
-        ? Promise.resolve([])
-        : validateDraft(env.COMPILER_URL, sources, undefined, changed),
+    (sources, changed) => checkMerged(r, sources, changed),
     user,
     a.resolution,
   )
