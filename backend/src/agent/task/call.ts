@@ -11,8 +11,8 @@ export class Calls {
   spent: Spent | undefined
   // Consecutive responses cut off at the output limit. Each retry asks for a smaller batch.
   overflows = 0
-  // The last reply was cut off, and what it finished was kept.
-  cutShort = false
+  // Set when only the first part of the last reply could be used: what was wrong with the rest.
+  cutShort: 'was cut off' | 'was not valid JSON to its end' | undefined
   // What went wrong with the last call of a stage, such as a file group.
   groupError: string | undefined
   // What was wrong with the last reply, which could not be used.
@@ -26,6 +26,7 @@ export class Calls {
     this.task.log.record({ note: 'Unusable reply: ' + detail, tokens: this.spent })
     if (this.unusable >= 2 || callsLeft === 1) return false
     this.unusable++
+    this.cutShort = undefined
     this.replyProblem = `Your last reply could not be used: ${detail}. Nothing in it ran. Send one valid step now.`
     this.task.o.activity('The reply could not be used. Asking again.')
     return true
@@ -53,7 +54,7 @@ export async function send(task: Task, turn: Turn): Promise<Next> {
         used: (tokens) => (calls.spent = tokens),
       }))
     calls.overflows = 0
-    calls.cutShort = false
+    calls.cutShort = undefined
   } catch (error) {
     const next = await recover(task, turn, error)
     if (next) return next
@@ -75,9 +76,16 @@ async function recover(task: Task, turn: Turn, error: unknown): Promise<Next> {
     turn.response = kept.response
     if (stage?.type === 'files') task.build!.split(kept.paths)
     if (stage && kept.paths) turn.stage = { type: stage.type, paths: kept.paths } as Stage
-    calls.cutShort = !stage && (kept.response as { kind?: string }).kind === 'continue'
-    o.activity('The reply was cut off. Keeping the ' + kept.what + ' it finished.')
-  } else if (error instanceof OutputLimit && !o.plan) {
+    const cutOff = error instanceof OutputLimit
+    const goesOn = !stage && (kept.response as { kind?: string }).kind === 'continue'
+    calls.cutShort = !goesOn ? undefined : cutOff ? 'was cut off' : 'was not valid JSON to its end'
+    o.activity(
+      (cutOff ? 'The reply was cut off.' : 'Part of the reply was unreadable.') +
+        ` Keeping the ${kept.what} it finished.`,
+    )
+    return
+  }
+  if (error instanceof OutputLimit && !o.plan) {
     o.guard()
     if (askForLess(task, turn)) return again
     if (task.draft.changes.length) return await outcome.proposal(error.message)
@@ -89,7 +97,7 @@ async function recover(task: Task, turn: Turn, error: unknown): Promise<Next> {
   }
   if (error instanceof BudgetLimit && task.draft.changes.length)
     return await outcome.proposal(error.message)
-  if (!kept) throw error
+  throw error
 }
 
 // The reply did not fit. Ask for a smaller part of the work, or for edits instead of whole files.

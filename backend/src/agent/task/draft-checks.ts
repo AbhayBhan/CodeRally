@@ -76,7 +76,15 @@ export class DraftChecks {
     const { task } = this
     const { o, log } = task
     if (this.checked === task.draft.version) return
-    ensure(task.draft.changes.length, 'There are no draft changes to compile.')
+    // Nothing has changed, or a repair put everything back. The project as it was is not for this task
+    // to check.
+    if (!task.draft.changes.length) {
+      this.checked = task.draft.version
+      this.errors = []
+      this.survived = []
+      task.repairs.undo = undefined
+      return
+    }
     for (const { from, to } of task.draft.renameJsx()) {
       o.activity(`Renamed ${from} to ${to} · it contains JSX`)
       log.jot(`The server renamed ${from} to ${to}, because it contains JSX`)

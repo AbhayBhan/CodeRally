@@ -67,6 +67,15 @@ async function runTool(task: Task, turn: Turn, batch: Batch, t: Tool) {
   if ('path' in t && !readTools.has(t.tool)) reading.attempted = true
   const key = JSON.stringify([task.draft.version, t])
   batch.progress.add(key)
+  if (t.tool === 'compile' && !task.draft.changes.length) {
+    o.activity('Nothing to check yet · no file has changed')
+    batch.did.push('asked for the checks before changing anything')
+    log.remember({
+      tool: t.tool,
+      result: { note: 'Nothing has changed yet, so there was nothing to check. Make the edits first.' },
+    })
+    return
+  }
   if (t.tool === 'compile') {
     await checks.compile(false)
     batch.did.push('ran the checks')

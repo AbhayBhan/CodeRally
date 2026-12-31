@@ -30,7 +30,7 @@ import {
   readLookup,
   wanted,
 } from '../../backend/src/agent/declarations.ts'
-import { schemaFor } from '../../backend/src/agent/step.ts'
+import { finishedParts, schemaFor } from '../../backend/src/agent/step.ts'
 import { memoryContext, updateMemories } from '../../backend/src/agent/memory.ts'
 import { outlineOf, viewOf } from '../../backend/src/agent/view.ts'
 import type { Room } from '../../backend/src/services/room.ts'
@@ -4576,4 +4576,107 @@ test('a game that StrictMode started twice is fixed without the model', async ()
     ['src/main.tsx'],
   )
   assert.match(result.reply, /started the app twice/)
+})
+
+test('a check with nothing changed is answered instead of ending the task', async () => {
+  const inputs: Record<string, any>[] = []
+  let checks = 0
+  const script = [step('continue', [{ tool: 'compile' }]), step('finish', [edit], 'Updated the title.')]
+  const result = await runAgent({
+    ...options,
+    async check() {
+      checks++
+      return []
+    },
+    async call(input) {
+      inputs.push(JSON.parse(input))
+      return script.shift()
+    },
+  })
+  assert.equal(result.kind, 'finish')
+  assert.equal(result.changes?.length, 1)
+  // Only the draft with the edit was checked, and the model was not told that a check passed.
+  assert.equal(checks, 1)
+  const [asked] = inputs[1].results
+  assert.equal(asked.tool, 'compile')
+  assert.equal(asked.success, undefined)
+  assert.match(JSON.stringify(asked), /Nothing has changed yet/)
+
+  // A repair that puts the only changed file back leaves nothing to check either.
+  const back = [
+    step('continue', [edit, { tool: 'compile' }]),
+    { edits: [{ path: app.path, match: edit.text, text: edit.match }] },
+    step('finish', [{ ...edit, text: 'Second title' }], 'Updated the title.'),
+  ]
+  const reverted = await runAgent({
+    ...options,
+    check: async (sources) =>
+      sources.some((f) => f.text.includes(edit.text))
+        ? [{ path: app.path, line: 3, message: "TS2304: Cannot find name 'title'." }]
+        : [],
+    call: async () => back.shift(),
+  })
+  assert.equal(reverted.kind, 'finish')
+  assert.match(reverted.changes![0].after!.text, /Second title/)
+})
+
+test('the complete edits of a reply that is not valid JSON are used, not asked for again', async () => {
+  const run = async (raw: string, more: Partial<Parameters<typeof runAgent>[0]> = {}) => {
+    const inputs: Record<string, any>[] = []
+    const events: string[] = []
+    const result = await runAgent({
+      ...options,
+      check: async () => [],
+      activity: (text) => events.push(text),
+      async call(input) {
+        inputs.push(JSON.parse(input))
+        if (inputs.length === 1) throw new BadReply('it was not valid JSON', finishedParts(raw))
+        return step('finish', [connect('./style.css')], 'Updated the title.')
+      },
+      ...more,
+    })
+    return { result, inputs, events }
+  }
+  const broken = `{"kind":"continue","tools":[${JSON.stringify(edit)},{"tool":"edit_file","path":"src/App.tsx","match":"a "quoted" b"`
+  const { result, inputs, events } = await run(broken)
+  assert.equal(result.kind, 'finish')
+  assert.match(result.changes![0].after!.text, /Updated title/)
+  assert.ok(events.some((e) => /unreadable.*Keeping the action/.test(e)))
+  assert.ok(!events.some((e) => /Asking again/.test(e)))
+  // The model is told what ran, and not that nothing did.
+  assert.equal(inputs.length, 2)
+  assert.equal(inputs[1].replyProblem, undefined)
+  assert.match(inputs[1].outputCorrection, /not valid JSON.*complete actions ran/)
+  assert.match(inputs[1].log.at(-1), /edited src\/App\.tsx/)
+
+  // On the last call the edit is kept too.
+  const last = await run(broken, { calls: 1 })
+  assert.equal(last.result.kind, 'partial')
+  assert.match(last.result.changes![0].after!.text, /Updated title/)
+
+  // A complete action that is no valid tool did not run, and the model hears only that.
+  const odd = await run(
+    '{"kind":"continue","tools":[{"tool":"no_such_tool"},{"tool":"edit_file","path":"src',
+  )
+  assert.match(odd.inputs[1].replyProblem, /not a valid step/)
+  assert.equal(odd.inputs[1].outputCorrection, undefined)
+
+  // Without a complete action there is nothing to keep, so it is asked again.
+  const empty = await run('{"kind":"continue","tools":[{"tool":"edit_file","path":"src')
+  assert.ok(empty.events.some((e) => /Asking again/.test(e)))
+  assert.match(empty.inputs[1].replyProblem, /not valid JSON/)
+})
+
+test('a draft offered at the call limit has the names its check gave the files', async () => {
+  const card = { tool: 'create_file', path: 'src/Card.ts', text: 'export const Card = () => <b>1</b>\n' }
+  const result = await runAgent({
+    ...options,
+    calls: 1,
+    call: async () => step('continue', [card, connect('./Card')]),
+  })
+  assert.equal(result.kind, 'partial')
+  assert.deepEqual(result.changes!.map((c) => c.after!.path).sort(), ['src/App.tsx', 'src/Card.tsx'])
+  assert.match(result.reply, /`src\/Card\.tsx`/)
+  // What is offered is what was checked, so Apply need not check it again.
+  assert.equal(fingerprint([...materialize(base, result.changes!).values()]), result.compiled)
 })

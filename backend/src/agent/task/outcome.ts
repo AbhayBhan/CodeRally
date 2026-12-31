@@ -42,13 +42,13 @@ export class Outcome {
   async proposal(reason?: string): Promise<Result> {
     const { task } = this
     task.o.guard()
-    const { changes } = task.draft
-    ensure(changes.length, reason ?? 'The agent proposed no changes.')
+    ensure(task.draft.changes.length, reason ?? 'The agent proposed no changes.')
     if (reason) task.o.activity(reason + ' Checking the unfinished draft.')
     await task.checks.compile()
     if (reason && task.checks.errors.length) return this.stopped(reason)
     ensure(!task.checks.errors.length, 'Unfinished draft failed compilation. No changes applied.')
-    return this.offer(changes, reason)
+    // Read them after the check, which can rename files and fix imports.
+    return this.offer(task.draft.changes, reason)
   }
   // A draft that passed its checks.
   private offer(changes: Change[], reason?: string): Result {

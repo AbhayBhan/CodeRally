@@ -65,7 +65,7 @@ function stepMessage(task: Task, turn: Turn) {
     outputCorrection: calls.overflows
       ? 'Your last response exceeded the output limit and was discarded. None of its tools ran. Send fewer files in this step and the rest in later steps.'
       : calls.cutShort
-        ? 'Your last response was cut off. Its complete actions ran, as log says, and the one being written was lost. Send that one and the rest now, in smaller steps.'
+        ? `Your last response ${calls.cutShort}. Its complete actions ran, as log says, and the one being written was lost. Send that one and the rest now, in smaller steps.`
         : undefined,
     replyProblem: calls.replyProblem,
     callsLeft: turn.callsLeft,
